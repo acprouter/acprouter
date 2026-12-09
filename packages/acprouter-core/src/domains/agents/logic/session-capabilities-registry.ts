@@ -1,4 +1,5 @@
 import type { PromptCapabilities } from "@agentclientprotocol/sdk";
+import { forgetSessionConfiguration } from "./session-config-registry";
 
 /**
  * What each live session's agent said it can accept in a prompt.
@@ -57,4 +58,5 @@ export function getSessionCapabilities(sessionId: string): PromptCapabilities | 
 /** Called when a session ends, so a long-lived Router process does not accumulate one entry per session forever. */
 export function forgetSessionCapabilities(sessionId: string): void {
   getRegistry().delete(sessionId);
+  forgetSessionConfiguration(sessionId);
 }

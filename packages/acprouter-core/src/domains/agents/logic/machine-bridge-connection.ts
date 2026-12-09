@@ -1,10 +1,19 @@
 import { type BridgeInitializeMeta, parseBridgeInitializeMeta } from "@acprouter/contract";
 import * as acp from "@agentclientprotocol/sdk";
+import { and, eq } from "drizzle-orm";
 import type { Database } from "../../../db";
+import { acprouterAgentSessions } from "../schema/agent-sessions";
 import type { AgentStatus } from "../schema/agents";
+import { acprouterAgents } from "../schema/agents";
 import { type OpenWebSocketLike, streamFromWebSocket } from "./acp-ws-stream";
 import { markAgentsDisconnected, upsertBridgedAgent } from "./agents-logic";
-import { registerMachineBridge, unregisterMachineBridge } from "./machine-bridge-registry";
+import {
+  bufferMachineSessionUpdate,
+  getMachineBridge,
+  isMachineSessionBound,
+  registerMachineBridge,
+  unregisterMachineBridge,
+} from "./machine-bridge-registry";
 import {
   getMachineOwnerId,
   markMachineOffline,
@@ -13,8 +22,14 @@ import {
 } from "./machines-logic";
 import { displayNameForRegistrySlug } from "./registry-sync";
 import {
+  requestConsumerSessionPermission,
+  requestSessionElicitation,
+} from "./session-elicitation-relay";
+import {
   DEFAULT_PERMISSION_TIMEOUT_MS,
   emitSessionUpdate,
+  recordConsumerPermissionOutcome,
+  recordConsumerPermissionRequest,
   requestSessionPermission,
 } from "./session-relay-registry";
 import { type KeepaliveWebSocketLike, startWebSocketKeepalive } from "./ws-keepalive";
@@ -86,6 +101,20 @@ export function acceptMachineBridgeConnection(
   }
 
   const stream = streamFromWebSocket(socket);
+  const ownsInteractionSession = async (sessionId: string) => {
+    await authorizationReady;
+    if (getMachineBridge(machineId)?.connection !== connection) return false;
+    const db = await dbPromise;
+    const [row] = await db
+      .select({ id: acprouterAgentSessions.id })
+      .from(acprouterAgentSessions)
+      .innerJoin(acprouterAgents, eq(acprouterAgents.id, acprouterAgentSessions.agentId))
+      .where(
+        and(eq(acprouterAgentSessions.id, sessionId), eq(acprouterAgents.machineId, machineId)),
+      )
+      .limit(1);
+    return Boolean(row);
+  };
   const connection = acp
     .client({ name: "acprouter" })
     .onNotification(acp.methods.client.session.update, (ctx) => {
@@ -95,9 +124,31 @@ export function acceptMachineBridgeConnection(
       // whether a browser is watching (`dbPromise`, not yet resolved `db` —
       // this handler is wired synchronously before `db` resolves, see this
       // function's own doc comment on that same constraint).
-      emitSessionUpdate(dbPromise, ctx.params.sessionId, ctx.params.update);
+      const publish = () => emitSessionUpdate(dbPromise, ctx.params.sessionId, ctx.params.update);
+      if (isMachineSessionBound(machineId, connection, ctx.params.sessionId)) publish();
+      else
+        bufferMachineSessionUpdate(
+          machineId,
+          connection,
+          ctx.params.sessionId,
+          Buffer.byteLength(JSON.stringify(ctx.params)),
+          publish,
+        );
     })
-    .onRequest(acp.methods.client.session.requestPermission, (ctx) => {
+    .onRequest(acp.methods.client.session.requestPermission, async (ctx) => {
+      if (!(await ownsInteractionSession(ctx.params.sessionId)))
+        return { outcome: { outcome: "cancelled" as const } };
+      const consumerResponse = requestConsumerSessionPermission(ctx.params, { signal: ctx.signal });
+      if (consumerResponse) {
+        recordConsumerPermissionRequest(dbPromise, ctx.params);
+        const response = await consumerResponse.catch(() => ({
+          outcome: { outcome: "cancelled" as const },
+        }));
+        if (!(await ownsInteractionSession(ctx.params.sessionId)))
+          return { outcome: { outcome: "cancelled" as const } };
+        recordConsumerPermissionOutcome(dbPromise, ctx.params.sessionId, response);
+        return response;
+      }
       // task #11: replaces the old "auto-answer allow" placeholder — the
       // exact failure mode spec §3 calls "silent auto-approval" by name.
       // Routes the real options ACP offered to whichever browser tab is
@@ -124,9 +175,21 @@ export function acceptMachineBridgeConnection(
         },
       ).then((outcome) => ({ outcome }));
     })
+    .onRequest("elicitation/create", async (ctx) => {
+      if (
+        !("sessionId" in ctx.params) ||
+        typeof ctx.params.sessionId !== "string" ||
+        !(await ownsInteractionSession(ctx.params.sessionId))
+      )
+        return { action: "decline" as const };
+      const response = await requestSessionElicitation(ctx.params, { signal: ctx.signal });
+      return (await ownsInteractionSession(ctx.params.sessionId))
+        ? response
+        : { action: "cancel" as const };
+    })
     .connect(stream);
 
-  void trackMachineBridgeConnection(
+  const authorizationReady = trackMachineBridgeConnection(
     dbPromise,
     machineId,
     connection,
@@ -134,6 +197,7 @@ export function acceptMachineBridgeConnection(
     presentedCredential,
     verifyLiveAuthorization,
   );
+  void authorizationReady.catch(() => connection.close(new Error("Bridge authorization failed")));
 }
 
 /**
@@ -203,7 +267,10 @@ async function trackMachineBridgeConnection(
   try {
     initializeResult = await connection.agent.request(
       acp.methods.agent.initialize,
-      { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} },
+      {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: { elicitation: { form: {}, url: {} } },
+      },
       { cancellationSignal: timeoutController.signal },
     );
   } catch (error) {

@@ -14,6 +14,8 @@ import {
 import { Skeleton } from "kui/skeleton";
 import Image from "next/image";
 import type * as React from "react";
+import { useEffect } from "react";
+import { useLocation } from "wouter";
 import { NavMain } from "./NavMain";
 import { NavUser } from "./NavUser";
 import { SpaceSelector } from "./SpaceSelector";
@@ -39,6 +41,11 @@ interface AppSidebarProps extends React.ComponentProps<typeof Sidebar> {
   onInviteMembersClick?: () => void;
   spaceSelectorReadonly?: boolean;
   spaceSelectorExtraMenuItems?: React.ReactNode;
+  /** See `SpaceSelectorProps.maxVisibleSpaces` — applies only with `onViewAllSpaces`. */
+  spaceSelectorMaxVisibleSpaces?: number;
+  onViewAllSpaces?: () => void;
+  /** See `SpaceSelectorProps.totalSpaces`. */
+  spaceSelectorTotalSpaces?: number;
   isLoadingSpaces?: boolean;
   /**
    * App branding configuration displayed when no spaces are available
@@ -80,6 +87,7 @@ interface AppSidebarProps extends React.ComponentProps<typeof Sidebar> {
     inviteMembers?: string;
     addSpace?: string;
     focusMode?: string;
+    viewAllSpaces?: string;
   };
   /**
    * Called when the user clicks the "enter agent focus mode" button in the SpaceSelector dropdown.
@@ -113,6 +121,15 @@ function SidebarFrame({
   mobileSidebarLabels?: { title: string; description: string };
 }) {
   const { isMobile, openMobile, setOpenMobile } = useSidebar();
+  const [location] = useLocation();
+  // On a phone the sidebar is a drawer laid over the page, so picking a page in it
+  // must reveal that page: close the drawer when the route's PATH changes. Keyed on
+  // the path alone, so a filter or view-state change in the query string leaves an
+  // open drawer be. On desktop the drawer state is unused and this is a no-op.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: closes on every path change
+  useEffect(() => {
+    setOpenMobile(false);
+  }, [location, setOpenMobile]);
   if (!isMobile || !mobileSidebarLabels) {
     return <Sidebar {...props}>{children}</Sidebar>;
   }
@@ -148,6 +165,9 @@ export function AppSidebar({
   onInviteMembersClick,
   spaceSelectorReadonly,
   spaceSelectorExtraMenuItems,
+  spaceSelectorMaxVisibleSpaces,
+  onViewAllSpaces,
+  spaceSelectorTotalSpaces,
   isLoadingSpaces,
   branding,
   appLogo,
@@ -224,6 +244,9 @@ export function AppSidebar({
             labels={spaceSelectorLabels}
             appLogo={appLogo}
             extraMenuItems={spaceSelectorExtraMenuItems}
+            maxVisibleSpaces={spaceSelectorMaxVisibleSpaces}
+            onViewAllSpaces={onViewAllSpaces}
+            totalSpaces={spaceSelectorTotalSpaces}
           />
         ) : null}
       </SidebarHeader>

@@ -31,6 +31,28 @@ wss.on("connection", (socket, req) => {
   // surfaces as a normal JSON-RPC error at `initialize`, never an opaque
   // pre-upgrade close.
   const authorized = agentId === EXPECTED_AGENT_ID && bearerKey === EXPECTED_API_KEY;
+  let policy = "default";
+  let mode = "default";
+  const configOptions = () => [
+    {
+      id: "permission_mode",
+      name: "Permission mode",
+      type: "select",
+      category: "mode",
+      currentValue: policy,
+      options: [
+        { value: "default", name: "Default" },
+        { value: "full", name: "Full access" },
+      ],
+    },
+  ];
+  const modes = () => ({
+    currentModeId: mode,
+    availableModes: [
+      { id: "default", name: "Default" },
+      { id: "full", name: "Full access" },
+    ],
+  });
 
   function send(message) {
     socket.send(JSON.stringify(message));
@@ -83,12 +105,82 @@ wss.on("connection", (socket, req) => {
     }
 
     if (message.method === "session/new") {
-      send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "sess_fake_router_1" } });
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: { sessionId: "sess_fake_router_1", configOptions: configOptions(), modes: modes() },
+      });
+      return;
+    }
+
+    if (message.method === "session/set_config_option" || message.method === "session/set_mode") {
+      const value =
+        message.method === "session/set_mode" ? message.params.modeId : message.params.value;
+      if (
+        message.params.sessionId !== "sess_fake_router_1" ||
+        !["default", "full"].includes(value) ||
+        (message.method === "session/set_config_option" &&
+          message.params.configId !== "permission_mode")
+      ) {
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: {
+            code: -32602,
+            message: "unsupported session or policy",
+            data: { receivedParams: message.params },
+          },
+        });
+        return;
+      }
+      if (message.params._meta?.reject) {
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: {
+            code: -32000,
+            message: "Policy locked",
+            data: { receivedParams: message.params },
+          },
+        });
+        return;
+      }
+      if (message.method === "session/set_mode") {
+        mode = value;
+        notifyClient("session/update", {
+          sessionId: message.params.sessionId,
+          update: { sessionUpdate: "current_mode_update", currentModeId: mode },
+        });
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { _meta: { receivedParams: message.params } },
+        });
+      } else {
+        policy = value;
+        notifyClient("session/update", {
+          sessionId: message.params.sessionId,
+          update: { sessionUpdate: "config_option_update", configOptions: configOptions() },
+        });
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { configOptions: configOptions(), _meta: { receivedParams: message.params } },
+        });
+      }
       return;
     }
 
     if (message.method === "session/load") {
       const { sessionId } = message.params;
+      if (sessionId === "sess_fake_router_1") {
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { modes: modes(), configOptions: configOptions() },
+        });
+        return;
+      }
       if (sessionId === "sess_router_rejected") {
         send({
           jsonrpc: "2.0",

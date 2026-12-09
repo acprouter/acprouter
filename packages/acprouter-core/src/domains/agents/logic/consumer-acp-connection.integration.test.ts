@@ -45,6 +45,8 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
   let bridgePort: number;
   let consumerWss: WebSocketServer;
   let consumerPort: number;
+  let hostAuthorized = true;
+  let hostChecks = 0;
 
   beforeAll(async () => {
     rmSync(SCRATCH_DIR, { recursive: true, force: true });
@@ -80,7 +82,10 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
       const dbPromise = Promise.resolve(db);
       const identityPromise = resolveConsumerAcpAuth(dbPromise, request);
       const server = new AcpServer({
-        agent: createConsumerAcpAgentApp(dbPromise, identityPromise),
+        agent: createConsumerAcpAgentApp(dbPromise, identityPromise, undefined, async () => {
+          hostChecks++;
+          return hostAuthorized;
+        }),
       });
       server.prepareWebSocketUpgrade().accept(socket);
     });
@@ -93,6 +98,7 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
   });
 
   afterEach(async () => {
+    hostAuthorized = true;
     await db.delete(acprouterConsumerApiKeys);
     await db.delete(acprouterAgentSessionEvents);
     await db.delete(acprouterAgentSessions);
@@ -110,7 +116,11 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
   }
 
   /** A real ACP AGENT app standing in for a bridged machine's CLI — implements enough of `session/new`/`session/prompt` (including a mid-turn permission round trip) to drive this test end to end. */
-  function buildFakeBridgedMachine(sessionId: string): acp.AgentApp {
+  function buildFakeBridgedMachine(
+    sessionId: string,
+    promptCapabilities?: acp.PromptCapabilities,
+  ): acp.AgentApp {
+    let cancelHeldPrompt: (() => void) | undefined;
     return acp
       .agent({ name: "fake-cli" })
       .onRequest(acp.methods.agent.initialize, () => ({
@@ -125,11 +135,16 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
           authDetail: null,
         },
       }))
-      .onRequest(acp.methods.agent.session.new, () => ({ sessionId }))
+      .onRequest(acp.methods.agent.session.new, () => ({
+        sessionId,
+        ...(promptCapabilities ? { _meta: { promptCapabilities } } : {}),
+      }))
       .onNotification(acp.methods.agent.session.cancel, (ctx) => {
         machineCancellations.push(ctx.params.sessionId);
+        cancelHeldPrompt?.();
       })
       .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
+        machinePrompts.push(ctx.params.prompt);
         const outcome = await ctx.client.request(acp.methods.client.session.requestPermission, {
           sessionId: ctx.params.sessionId,
           toolCall: {
@@ -144,6 +159,56 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
           ],
         });
         machinePermissionOutcomes.push(outcome);
+        if (
+          ctx.params.prompt.some(
+            (block) => block.type === "text" && block.text === "hold-until-stop",
+          )
+        ) {
+          await new Promise<void>((resolve) => {
+            cancelHeldPrompt = resolve;
+            machineHeldSessions.add(ctx.params.sessionId);
+          });
+          machineHeldSessions.delete(ctx.params.sessionId);
+          cancelHeldPrompt = undefined;
+          return { stopReason: "cancelled" };
+        }
+        if (
+          ctx.params.prompt.some(
+            (block) => block.type === "text" && block.text === "parallel-permissions",
+          )
+        ) {
+          machineParallelPermissionOutcomes = await Promise.all(
+            ["first", "second"].map((name) =>
+              ctx.client.request(acp.methods.client.session.requestPermission, {
+                sessionId: ctx.params.sessionId,
+                toolCall: { toolCallId: name, title: name, status: "pending" },
+                options: [{ optionId: `allow-${name}`, name: "Allow", kind: "allow_once" }],
+                _meta: { original: name },
+              }),
+            ),
+          );
+        }
+        if (
+          ctx.params.prompt.some(
+            (block) => block.type === "text" && block.text === "form-questions",
+          )
+        ) {
+          machineFormOutcomes = await Promise.all(
+            ["first", "second"].map((name) =>
+              ctx.client.request("elicitation/create", {
+                sessionId: ctx.params.sessionId,
+                mode: "form",
+                message: `Question ${name}`,
+                requestedSchema: {
+                  type: "object",
+                  properties: { answer: { type: "string", title: name } },
+                  required: ["answer"],
+                },
+                _meta: { original: name },
+              }),
+            ),
+          );
+        }
         await ctx.client.notify(acp.methods.client.session.update, {
           sessionId: ctx.params.sessionId,
           update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "PONG" } },
@@ -153,11 +218,16 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
   }
 
   let machinePermissionOutcomes: acp.RequestPermissionResponse[] = [];
+  let machineFormOutcomes: acp.CreateElicitationResponse[] = [];
+  let machineParallelPermissionOutcomes: acp.RequestPermissionResponse[] = [];
   let machineCancellations: string[] = [];
+  const machinePrompts: acp.ContentBlock[][] = [];
+  const machineHeldSessions = new Set<string>();
 
   async function connectFakeBridgedMachine(
     ownerId = "local",
     sessionId = "sess_consumer_e2e_1",
+    promptCapabilities?: acp.PromptCapabilities,
   ): Promise<string> {
     return runWithMemberContext({ db, ownerId }, async () => {
       const minted = await mintEnrollmentToken(db, {}, "http://example.test");
@@ -169,7 +239,7 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
       const cliSocket = new WebSocket(
         `ws://127.0.0.1:${bridgePort}?machineId=${redeemed.machineId}`,
       );
-      const agentApp = buildFakeBridgedMachine(sessionId);
+      const agentApp = buildFakeBridgedMachine(sessionId, promptCapabilities);
       await new Promise<acp.AgentConnection>((resolve, reject) => {
         cliSocket.once("open", () => resolve(agentApp.connect(streamFromWebSocket(cliSocket))));
         cliSocket.once("error", reject);
@@ -186,7 +256,16 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
     });
   }
 
-  async function connectConsumer(agentId: string, rawKey: string) {
+  async function connectConsumer(
+    agentId: string,
+    rawKey: string,
+    onElicitation?: (
+      request: acp.CreateElicitationRequest,
+    ) => Promise<acp.CreateElicitationResponse>,
+    onPermission?: (
+      request: acp.RequestPermissionRequest,
+    ) => Promise<acp.RequestPermissionResponse>,
+  ) {
     const socket = new WebSocket(`ws://127.0.0.1:${consumerPort}?agentId=${agentId}`, {
       headers: { authorization: `Bearer ${rawKey}` },
     });
@@ -194,7 +273,22 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
       socket.once("open", () => resolve(streamFromWebSocket(socket)));
       socket.once("error", reject);
     });
-    return { client: acp.client({ name: "tenant-test-consumer" }).connect(stream), socket };
+    return {
+      client: acp
+        .client({ name: "tenant-test-consumer" })
+        .onRequest(acp.methods.client.session.requestPermission, ({ params }) =>
+          onPermission
+            ? onPermission(params)
+            : {
+                outcome: { outcome: "selected" as const, optionId: "allow" },
+              },
+        )
+        .onRequest("elicitation/create", ({ params }) =>
+          onElicitation ? onElicitation(params) : { action: "decline" as const },
+        )
+        .connect(stream),
+      socket,
+    };
   }
 
   it.each(["tenant-a", "tenant-b"])(
@@ -214,6 +308,56 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
       ).rejects.toBeTruthy();
       client.close();
       socket.close();
+    },
+  );
+
+  it.each([true, false])(
+    "uses the native session's image support (%s) across real consumer and bridge WebSockets",
+    async (supported) => {
+      const ownerId = "image-owner";
+      const agentId = await connectFakeBridgedMachine(ownerId, `image-session-${supported}`, {
+        image: supported,
+      });
+      const minted = await runWithMemberContext({ db, ownerId }, () =>
+        mintConsumerApiKey(db, agentId, "image key", "http://127.0.0.1:15420"),
+      );
+      const { client, socket } = await connectConsumer(agentId, minted.rawKey);
+      try {
+        const initialized = await client.agent.request(acp.methods.agent.initialize, {
+          protocolVersion: acp.PROTOCOL_VERSION,
+          clientCapabilities: {},
+        });
+        expect(initialized.agentCapabilities?.promptCapabilities?.image).toBe(true);
+        const created = await client.agent.request(acp.methods.agent.session.new, {
+          cwd: "/",
+          mcpServers: [],
+        });
+        expect(created._meta?.promptCapabilities).toEqual({ image: supported });
+        const prompt: acp.ContentBlock[] = [
+          { type: "text", text: "Read the uploaded image" },
+          {
+            type: "image",
+            data: Buffer.from("image-content").toString("base64"),
+            mimeType: "image/png",
+          },
+          { type: "text", text: "Describe only what you can see" },
+        ];
+        const before = machinePrompts.length;
+        const result = client.agent.request(acp.methods.agent.session.prompt, {
+          sessionId: created.sessionId,
+          prompt,
+        });
+        if (supported) {
+          await expect(result).resolves.toEqual({ stopReason: "end_turn" });
+          expect(machinePrompts.at(-1)).toEqual(prompt);
+        } else {
+          await expect(result).rejects.toBeTruthy();
+          expect(machinePrompts.length).toBe(before);
+        }
+      } finally {
+        client.close();
+        socket.close();
+      }
     },
   );
 
@@ -261,20 +405,227 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
       expect(foreignSession.status).toBe("active");
       expect(machineCancellations).toEqual([]);
       await b.client.agent.notify(acp.methods.agent.session.cancel, { sessionId: "session-b" });
-      await waitFor(async () => {
-        const [row] = await db
-          .select()
-          .from(acprouterAgentSessions)
-          .where(eq(acprouterAgentSessions.id, "session-b"));
-        return row.status === "ended";
-      });
+      await waitFor(async () => machineCancellations.length > 0);
       expect(machineCancellations).toEqual(["session-b"]);
+      const [stopped] = await db
+        .select()
+        .from(acprouterAgentSessions)
+        .where(eq(acprouterAgentSessions.id, "session-b"));
+      expect(stopped.status).not.toBe("ended");
+      expect(stopped.endedAt).toBeNull();
       for (const { client, socket } of [a, b]) {
         client.close();
         socket.close();
       }
     },
   );
+
+  it("binds sessions to the creating consumer and preserves the session after stop", async () => {
+    machineCancellations = [];
+    const agentId = await connectFakeBridgedMachine("tenant-a", "bound-consumer-session");
+    const [keyA, keyB] = await runWithMemberContext({ db, ownerId: "tenant-a" }, () =>
+      Promise.all([
+        mintConsumerApiKey(db, agentId, "consumer A", "http://localhost"),
+        mintConsumerApiKey(db, agentId, "consumer B", "http://localhost"),
+      ]),
+    );
+    const a = await connectConsumer(agentId, keyA.rawKey);
+    const b = await connectConsumer(agentId, keyB.rawKey);
+    try {
+      for (const connection of [a, b])
+        await connection.client.agent.request(acp.methods.agent.initialize, {
+          protocolVersion: acp.PROTOCOL_VERSION,
+          clientCapabilities: {},
+        });
+      const { sessionId } = await a.client.agent.request(acp.methods.agent.session.new, {
+        cwd: "/",
+        mcpServers: [],
+      });
+      const [stored] = await db
+        .select()
+        .from(acprouterAgentSessions)
+        .where(eq(acprouterAgentSessions.id, sessionId));
+      expect(stored.consumerId).toBe(keyA.key.id);
+      await expect(
+        b.client.agent.request(acp.methods.agent.session.load, {
+          sessionId,
+          cwd: "/",
+          mcpServers: [],
+        }),
+      ).rejects.toBeTruthy();
+      await expect(
+        b.client.agent.request(acp.methods.agent.session.prompt, {
+          sessionId,
+          prompt: [{ type: "text", text: "foreign" }],
+        }),
+      ).rejects.toBeTruthy();
+      await expect(
+        b.client.agent.request(acp.methods.agent.session.setMode, { sessionId, modeId: "unsafe" }),
+      ).rejects.toBeTruthy();
+      await expect(
+        b.client.agent.request(acp.methods.agent.session.setConfigOption, {
+          sessionId,
+          configId: "model",
+          value: "other",
+        }),
+      ).rejects.toBeTruthy();
+      await b.client.agent.notify(acp.methods.agent.session.cancel, { sessionId });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(machineCancellations).toEqual([]);
+      await a.client.agent.notify(acp.methods.agent.session.cancel, { sessionId });
+      await waitFor(async () => machineCancellations.length === 1);
+      const response = await a.client.agent.request(acp.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "continue after stop" }],
+      });
+      expect(response.stopReason).toBe("end_turn");
+      const [continued] = await db
+        .select()
+        .from(acprouterAgentSessions)
+        .where(eq(acprouterAgentSessions.id, sessionId));
+      expect(continued.status).not.toBe("ended");
+      await db
+        .update(acprouterConsumerApiKeys)
+        .set({ revokedAt: new Date() })
+        .where(eq(acprouterConsumerApiKeys.id, keyA.key.id));
+      await expect(
+        a.client.agent.request(acp.methods.agent.session.load, {
+          sessionId,
+          cwd: "/",
+          mcpServers: [],
+        }),
+      ).rejects.toBeTruthy();
+    } finally {
+      for (const connection of [a, b]) {
+        connection.client.close();
+        connection.socket.close();
+      }
+    }
+  });
+
+  it("forwards parallel typed forms with their original schema and distinct RPC answers", async () => {
+    const agentId = await connectFakeBridgedMachine("tenant-a", "form-consumer-session");
+    const key = await runWithMemberContext({ db, ownerId: "tenant-a" }, () =>
+      mintConsumerApiKey(db, agentId, "forms", "http://localhost"),
+    );
+    const seen: acp.CreateElicitationRequest[] = [];
+    const consumer = await connectConsumer(agentId, key.rawKey, async (request) => {
+      seen.push(request);
+      return { action: "accept", content: { answer: String(request._meta?.original) } };
+    });
+    try {
+      await consumer.client.agent.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: { elicitation: { form: {} } },
+      });
+      const { sessionId } = await consumer.client.agent.request(acp.methods.agent.session.new, {
+        cwd: "/ignored",
+        mcpServers: [],
+      });
+      const result = await consumer.client.agent.request(acp.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "form-questions" }],
+      });
+      expect(result.stopReason).toBe("end_turn");
+      expect(machineFormOutcomes).toEqual([
+        { action: "accept", content: { answer: "first" } },
+        { action: "accept", content: { answer: "second" } },
+      ]);
+      expect(seen).toHaveLength(2);
+      expect(seen[0]).toMatchObject({
+        mode: "form",
+        requestedSchema: { required: ["answer"], properties: { answer: { title: "first" } } },
+        _meta: { original: "first" },
+      });
+      expect(seen[0]?._meta?.["acprouter.interactionId"]).not.toBe(
+        seen[1]?._meta?.["acprouter.interactionId"],
+      );
+    } finally {
+      consumer.client.close();
+      consumer.socket.close();
+    }
+  });
+
+  it("keeps parallel consumer approvals independent and rejects an unoffered option", async () => {
+    const agentId = await connectFakeBridgedMachine("tenant-a", "permission-consumer-session");
+    const key = await runWithMemberContext({ db, ownerId: "tenant-a" }, () =>
+      mintConsumerApiKey(db, agentId, "permissions", "http://localhost"),
+    );
+    const ids: string[] = [];
+    const consumer = await connectConsumer(agentId, key.rawKey, undefined, async (request) => {
+      const id = request._meta?.["acprouter.interactionId"];
+      if (typeof id === "string") ids.push(id);
+      return {
+        outcome: {
+          outcome: "selected",
+          optionId:
+            request.toolCall.toolCallId === "second"
+              ? "unoffered"
+              : (request.options[0]?.optionId ?? ""),
+        },
+      };
+    });
+    try {
+      await consumer.client.agent.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      const { sessionId } = await consumer.client.agent.request(acp.methods.agent.session.new, {
+        cwd: "/",
+        mcpServers: [],
+      });
+      await consumer.client.agent.request(acp.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "parallel-permissions" }],
+      });
+      expect(machineParallelPermissionOutcomes).toEqual([
+        { outcome: { outcome: "selected", optionId: "allow-first" } },
+        { outcome: { outcome: "cancelled" } },
+      ]);
+      expect(new Set(ids).size).toBe(3);
+    } finally {
+      consumer.client.close();
+      consumer.socket.close();
+    }
+  });
+
+  it("stops an active native turn and continues in the same remote conversation", async () => {
+    const agentId = await connectFakeBridgedMachine("tenant-a", "active-stop-session");
+    const key = await runWithMemberContext({ db, ownerId: "tenant-a" }, () =>
+      mintConsumerApiKey(db, agentId, "stop", "http://localhost"),
+    );
+    const consumer = await connectConsumer(agentId, key.rawKey);
+    try {
+      await consumer.client.agent.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      const { sessionId } = await consumer.client.agent.request(acp.methods.agent.session.new, {
+        cwd: "/",
+        mcpServers: [],
+      });
+      const prompt = consumer.client.agent.request(acp.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "hold-until-stop" }],
+      });
+      await waitFor(async () => machineHeldSessions.has(sessionId));
+      await consumer.client.agent.notify(acp.methods.agent.session.cancel, { sessionId });
+      expect((await prompt).stopReason).toBe("cancelled");
+      const [stopped] = await db
+        .select()
+        .from(acprouterAgentSessions)
+        .where(eq(acprouterAgentSessions.id, sessionId));
+      expect(stopped.endedAt).toBeNull();
+      const resumed = await consumer.client.agent.request(acp.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "continue" }],
+      });
+      expect(resumed.stopReason).toBe("end_turn");
+    } finally {
+      consumer.client.close();
+      consumer.socket.close();
+    }
+  });
 
   it("rejects a wrong bearer credential at `initialize`, never at the upgrade itself", async () => {
     const agentId = await connectFakeBridgedMachine();
@@ -298,6 +649,40 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
 
     client.close();
     consumerSocket.close();
+  });
+
+  it("rechecks hosted enrollment authority at the next control boundary", async () => {
+    const agentId = await connectFakeBridgedMachine("host-authority", "host-authority-session");
+    const key = await runWithMemberContext({ db, ownerId: "host-authority" }, () =>
+      mintConsumerApiKey(db, agentId, "Buda", "http://localhost"),
+    );
+    const consumer = await connectConsumer(agentId, key.rawKey);
+    try {
+      await consumer.client.agent.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      const checksBeforeRevocation = hostChecks;
+      hostAuthorized = false;
+      await expect(
+        consumer.client.agent.request(acp.methods.agent.session.new, { cwd: "/", mcpServers: [] }),
+      ).rejects.toBeTruthy();
+      expect(hostChecks).toBeGreaterThan(checksBeforeRevocation);
+      expect(
+        await db
+          .select()
+          .from(acprouterAgentSessions)
+          .where(eq(acprouterAgentSessions.id, "host-authority-session")),
+      ).toHaveLength(0);
+      const [stillLiveKey] = await db
+        .select()
+        .from(acprouterConsumerApiKeys)
+        .where(eq(acprouterConsumerApiKeys.id, key.key.id));
+      expect(stillLiveKey.revokedAt).toBeNull();
+    } finally {
+      consumer.client.close();
+      consumer.socket.close();
+    }
   });
 
   it.each(["local", "hosted-tenant"])(

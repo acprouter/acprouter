@@ -19,6 +19,7 @@ import {
   ChevronUp,
   Cloud,
   Focus,
+  LayoutList,
   Monitor,
   Plus,
   Settings,
@@ -26,6 +27,7 @@ import {
 } from "lucide-react";
 import * as React from "react";
 import { AvatarLogo } from "../avatar-logo";
+import { orderSpacesByRecent, useRecentSpaceIds } from "./recent-spaces";
 import type { Space } from "./types";
 
 /** Whether a space is a synthetic "remote space" (e.g. a connected tunnel). */
@@ -130,6 +132,28 @@ const getPlanBadgeStyle = (plan: string) => {
   return "bg-transparent text-muted-foreground/50 border border-border/30";
 };
 
+/**
+ * The spaces listed in the menu when a host caps the list (`maxVisibleSpaces`).
+ *
+ * Keeps the order it is given (the menu passes recently active first, see
+ * `orderSpacesByRecent`) and always includes the active space — swapped in for
+ * the last visible row when it falls past the cap — so the check mark never
+ * points at a row that was cut. Uncapped, or under the cap, it is the list as-is.
+ */
+export const pickVisibleSpaces = <T extends Pick<Space, "id">>(
+  spaces: T[],
+  activeSpaceId: string | undefined,
+  maxVisibleSpaces?: number,
+): T[] => {
+  if (!maxVisibleSpaces || maxVisibleSpaces < 1 || spaces.length <= maxVisibleSpaces) {
+    return spaces;
+  }
+  const head = spaces.slice(0, maxVisibleSpaces);
+  if (!activeSpaceId || head.some((space) => space.id === activeSpaceId)) return head;
+  const active = spaces.find((space) => space.id === activeSpaceId);
+  return active ? [...head.slice(0, maxVisibleSpaces - 1), active] : head;
+};
+
 export interface SpaceSelectorProps {
   spaces: Space[];
   activeSpace?: Space;
@@ -148,6 +172,8 @@ export interface SpaceSelectorProps {
     addSpace?: string;
     /** Tooltip for the focus-mode button (top-right of dropdown header). */
     focusMode?: string;
+    /** Row that opens the full list once the menu is capped (`maxVisibleSpaces`). */
+    viewAllSpaces?: string;
   };
   /** Use compact button size (md:h-8 md:p-0) */
   compact?: boolean;
@@ -155,6 +181,22 @@ export interface SpaceSelectorProps {
   appLogo?: string;
   /** Optional secondary workspace actions rendered after the primary Space actions. */
   extraMenuItems?: React.ReactNode;
+  /**
+   * Cap on how many spaces the menu lists. Past it, the menu shows that many
+   * (always including the active one) plus a "view all" row that calls
+   * `onViewAllSpaces`. Both must be set for the cap to apply; omit them and every
+   * space is listed, exactly as before. For people who belong to dozens of
+   * spaces (agencies, partners), where a full list buries the menu's other
+   * destinations.
+   */
+  maxVisibleSpaces?: number;
+  onViewAllSpaces?: () => void;
+  /**
+   * How many spaces the user has, when `spaces` is only some of them (a host
+   * that loads a bounded slice for people in hundreds of spaces). Drives the
+   * counts, and the "view all" row whenever spaces are left out.
+   */
+  totalSpaces?: number;
 }
 
 const defaultLabels = {
@@ -177,6 +219,9 @@ export function SpaceSelector({
   compact = false,
   appLogo,
   extraMenuItems,
+  maxVisibleSpaces,
+  onViewAllSpaces,
+  totalSpaces,
 }: SpaceSelectorProps) {
   const { isMobile, state } = useSidebar();
   const isCollapsed = state === "collapsed";
@@ -191,6 +236,8 @@ export function SpaceSelector({
 
   // Control dropdown open state
   const [isOpen, setIsOpen] = React.useState(false);
+  const isMountedRef = React.useRef(false);
+  const pendingModalActionRef = React.useRef<(() => void) | undefined>(undefined);
   const [isHydrated, setIsHydrated] = React.useState(false);
   const [scrollRegion, setScrollRegion] = React.useState<HTMLDivElement | null>(null);
   const scrollContentRef = React.useRef<HTMLDivElement>(null);
@@ -201,10 +248,24 @@ export function SpaceSelector({
   const currentSpace = activeSpace || internalActiveSpace;
   const logoSrc = currentSpace?.logo || appLogo;
 
+  // Recently active spaces first, so the ones in use stay within reach (and
+  // inside the cap) however many spaces someone belongs to. Only the host's
+  // `activeSpace` is recorded — not the `spaces[0]` fallback shown while it loads.
+  const recentSpaceIds = useRecentSpaceIds(activeSpace?.id);
+  const orderedSpaces = React.useMemo(
+    () => orderSpacesByRecent(spaces, recentSpaceIds),
+    [spaces, recentSpaceIds],
+  );
+
   // Streaming SSR can expose this button before React attaches the dropdown
   // handler. Keep it disabled until hydration so an early click is not lost.
   React.useEffect(() => {
+    isMountedRef.current = true;
     setIsHydrated(true);
+    return () => {
+      isMountedRef.current = false;
+      pendingModalActionRef.current = undefined;
+    };
   }, []);
 
   const updateScrollAffordances = React.useCallback(() => {
@@ -246,22 +307,24 @@ export function SpaceSelector({
     setIsOpen(false); // Close dropdown after space change
   };
 
-  const handleSettingsClick = () => {
-    setIsOpen(false); // Close dropdown before opening settings modal
-    onSettingsClick?.();
+  const handleModalAction = (action: (() => void) | undefined) => {
+    pendingModalActionRef.current = action;
+    setIsOpen(false);
   };
 
-  const handleInviteMembersClick = () => {
-    setIsOpen(false); // Close dropdown before opening invite modal
-    onInviteMembersClick?.();
-  };
-
-  const handleAddSpace = () => {
-    setIsOpen(false); // Close dropdown before opening add space modal
-    onAddSpace?.();
+  const handleViewAllSpaces = () => {
+    setIsOpen(false);
+    onViewAllSpaces?.();
   };
 
   if (!currentSpace) return null;
+
+  // The cap only applies when the host also gives a way to reach the rest.
+  const listedSpaces = onViewAllSpaces
+    ? pickVisibleSpaces(orderedSpaces, currentSpace.id, maxVisibleSpaces)
+    : orderedSpaces;
+  const spaceCount = Math.max(totalSpaces ?? 0, spaces.length);
+  const hasHiddenSpaces = listedSpaces.length < spaceCount;
 
   if (readonly) {
     const logoSrc = currentSpace.logo || appLogo;
@@ -305,7 +368,13 @@ export function SpaceSelector({
   return (
     <SidebarMenu>
       <SidebarMenuItem>
-        <DropdownMenu open={isOpen} onOpenChange={setIsOpen}>
+        <DropdownMenu
+          open={isOpen}
+          onOpenChange={(open) => {
+            if (open) pendingModalActionRef.current = undefined;
+            setIsOpen(open);
+          }}
+        >
           <DropdownMenuTrigger asChild>
             <SidebarMenuButton
               disabled={!isHydrated}
@@ -342,6 +411,15 @@ export function SpaceSelector({
             align="start"
             side={isMobile ? "bottom" : "right"}
             sideOffset={4}
+            onCloseAutoFocus={() => {
+              const action = pendingModalActionRef.current;
+              pendingModalActionRef.current = undefined;
+              if (action) {
+                queueMicrotask(() => {
+                  if (isMountedRef.current) action();
+                });
+              }
+            }}
           >
             {/* Active Space Header */}
             <div
@@ -399,7 +477,7 @@ export function SpaceSelector({
                       variant="outline"
                       size="sm"
                       className="h-8 flex-1 text-xs"
-                      onClick={handleSettingsClick}
+                      onClick={() => handleModalAction(onSettingsClick)}
                     >
                       <Settings className="mr-1.5 size-3.5" />
                       {labels.settings}
@@ -410,7 +488,7 @@ export function SpaceSelector({
                       variant="outline"
                       size="sm"
                       className="h-8 flex-1 text-xs"
-                      onClick={handleInviteMembersClick}
+                      onClick={() => handleModalAction(onInviteMembersClick)}
                     >
                       <UserPlus className="mr-1.5 size-3.5" />
                       {labels.inviteMembers}
@@ -441,9 +519,9 @@ export function SpaceSelector({
               >
                 <div ref={scrollContentRef}>
                   <DropdownMenuLabel className="px-2 py-1.5 text-muted-foreground text-xs">
-                    {labels.spaces} · {spaces.length}
+                    {labels.spaces} · {spaceCount}
                   </DropdownMenuLabel>
-                  {spaces.map((space) => {
+                  {listedSpaces.map((space) => {
                     const isActive = space.id === currentSpace.id;
                     return (
                       <DropdownMenuItem
@@ -475,13 +553,27 @@ export function SpaceSelector({
                     );
                   })}
 
+                  {hasHiddenSpaces && (
+                    <DropdownMenuItem
+                      className="cursor-pointer gap-2 p-2"
+                      onClick={handleViewAllSpaces}
+                    >
+                      <div className="flex size-6 items-center justify-center rounded-md border bg-background">
+                        <LayoutList className="size-4" />
+                      </div>
+                      <span className="text-muted-foreground">
+                        {labels.viewAllSpaces ?? "View all spaces"} · {spaceCount}
+                      </span>
+                    </DropdownMenuItem>
+                  )}
+
                   {onAddSpace && (
                     <>
                       <DropdownMenuSeparator className="my-0" />
                       <div className="p-1">
                         <DropdownMenuItem
                           className="cursor-pointer gap-2 p-2"
-                          onClick={handleAddSpace}
+                          onClick={() => handleModalAction(onAddSpace)}
                         >
                           <div className="flex size-6 items-center justify-center rounded-md border bg-background">
                             <Plus className="size-4" />

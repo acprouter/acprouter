@@ -26,8 +26,8 @@ const FIXTURE = fileURLToPath(
 );
 
 // This acceptance path uses both production WebSocket handlers, the real CLI
-// bridge, a real stdio subprocess and an isolated migrated database. Only the
-// final model is deterministic; no production bridge, credentials or LLM calls.
+// bridge, a real stdio subprocess and an isolated migrated database. The final
+// agent is a deterministic ACP fixture; no user bridge, credentials or LLM calls.
 describe("consumer → Router → CLI bridge session recovery", () => {
   let scratch: string;
   let db: Database;
@@ -150,7 +150,9 @@ describe("consumer → Router → CLI bridge session recovery", () => {
         registrySlug: "codex-acp",
         authStatus: { state: "ok" },
         resolveDistribution: (slug) =>
-          slug === "codex-acp" ? { command: process.execPath, args: [FIXTURE] } : null,
+          slug === "codex-acp"
+            ? { command: process.execPath, args: [FIXTURE, "--policies"] }
+            : null,
         log: (line) => logs.push(line),
       });
       bridges.push(bridge);
@@ -241,6 +243,66 @@ describe("consumer → Router → CLI bridge session recovery", () => {
     ).toEqual({
       sessionId: created.sessionId,
       turns: 4,
+      policy: "default",
+      mode: "default",
     });
+
+    expect(
+      created.configOptions?.find((option) => option.id === "permission_mode")?.currentValue,
+    ).toBe("default");
+    expect(created.modes?.availableModes.map((mode) => mode.id)).toEqual(["default", "full"]);
+    const config = await consumer.client.agent.request(acp.methods.agent.session.setConfigOption, {
+      sessionId: created.sessionId,
+      configId: "permission_mode",
+      value: "full",
+    });
+    expect(
+      config.configOptions.find((option) => option.id === "permission_mode")?.currentValue,
+    ).toBe("full");
+    await consumer.client.agent.request(acp.methods.agent.session.setMode, {
+      sessionId: created.sessionId,
+      modeId: "full",
+    });
+    expect(
+      JSON.parse(readFileSync(path.join(scratch, ".fake-stdio-session.json"), "utf8")),
+    ).toMatchObject({ policy: "full", mode: "full" });
+    bridgeSocket.terminate();
+    await waitUntil(() => getMachineBridge(machine.machineId) === undefined);
+    const lastBridge = bridges.at(-1);
+    if (!lastBridge) throw new Error("Expected live fixture bridge");
+    await lastBridge.disposeAllSessions();
+    bridgeSocket = await connectBridge(machine.machineId, makeBridge());
+    const loaded = await consumer.client.agent.request(acp.methods.agent.session.load, {
+      sessionId: created.sessionId,
+      cwd: "/must-stay-ignored",
+      mcpServers: [],
+    });
+    expect(
+      loaded.configOptions?.find((option) => option.id === "permission_mode")?.currentValue,
+    ).toBe("full");
+    expect(loaded.modes?.currentModeId).toBe("full");
+    await consumer.client.agent.request(acp.methods.agent.session.setConfigOption, {
+      sessionId: created.sessionId,
+      configId: "permission_mode",
+      value: "default",
+    });
+    await consumer.client.agent.request(acp.methods.agent.session.setMode, {
+      sessionId: created.sessionId,
+      modeId: "default",
+    });
+    const permissionsBefore = consumer.permissions();
+    await prompt();
+    expect(consumer.permissions()).toBe(permissionsBefore + 1);
+    const updatedAudit = readFileSync(path.join(scratch, ".fake-stdio-events.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { method: string });
+    expect(
+      updatedAudit.filter((event) => event.method === "session/set_config_option"),
+    ).toHaveLength(2);
+    expect(updatedAudit.filter((event) => event.method === "session/set_mode")).toHaveLength(2);
+    expect(
+      JSON.parse(readFileSync(path.join(scratch, ".fake-stdio-session.json"), "utf8")),
+    ).toMatchObject({ turns: 5, policy: "default", mode: "default" });
   });
 });

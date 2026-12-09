@@ -8,6 +8,7 @@ import { runStatus } from "./commands/status";
 import { runStop } from "./commands/stop";
 import { RUN_BRIDGE_COMMAND } from "./daemon/local-daemon";
 import { runBridgeProcess } from "./daemon/runner";
+import { resolveCliVersion } from "./version";
 
 // Handled before Commander ever parses argv: this must never appear in
 // --help, and must never go through user-facing option validation. See
@@ -19,7 +20,8 @@ if (process.argv[2] === RUN_BRIDGE_COMMAND) {
   const program = new Command();
   program
     .name("acprouter")
-    .description("ACP Router local bridge — put this machine's agents on the network");
+    .description("ACP Router local bridge — put this machine's agents on the network")
+    .version(resolveCliVersion());
 
   program
     .command("connect")

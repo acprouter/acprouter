@@ -44,18 +44,31 @@
 import type { AgentSessionStreamEventVO } from "@acprouter/contract";
 import * as acp from "@agentclientprotocol/sdk";
 import { ORPCError } from "@orpc/server";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
+import { z } from "zod";
 import { runWithMemberContext } from "../../../context";
 import type { Database } from "../../../db";
+import { acprouterAgentSessions } from "../schema/agent-sessions";
 import { acprouterAgents } from "../schema/agents";
-import { resolveConsumerApiKeyId } from "./consumer-api-keys-logic";
-import { listSessionEvents } from "./session-events-logic";
-import { flushSessionEvents, resolveSessionPermission } from "./session-relay-registry";
-import { getSessionAgentId } from "./session-status-logic";
+import { acprouterConsumerApiKeys } from "../schema/consumer-api-keys";
 import {
-  endAgentSession,
+  resolveAcpDiagnosticConnectionId,
+  runWithAcpDiagnosticConnection,
+} from "./acp-diagnostic-context";
+import { resolveConsumerApiKeyId } from "./consumer-api-keys-logic";
+import { getSessionCapabilities } from "./session-capabilities-registry";
+import { registerSessionElicitationHandler } from "./session-elicitation-relay";
+import {
+  getSessionHistoryManifest,
+  listSessionEventPage,
+  readSessionHistoryPage,
+} from "./session-events-logic";
+import { flushSessionEvents, resolveSessionPermission } from "./session-relay-registry";
+import {
+  cancelAgentTurn,
   loadAgentSession,
   promptAgentSession,
+  setAgentSessionConfiguration,
   startAgentSession,
 } from "./sessions-logic";
 
@@ -101,19 +114,6 @@ export async function resolveConsumerAcpAuth(
     .where(eq(acprouterAgents.id, agentId))
     .limit(1);
   return agent ? { agentId, keyId, ownerId: agent.ownerId } : null;
-}
-
-/** Real ACP `ContentBlock[]` → the plain text `promptAgentSession` takes — same reduction Buda's `contentBlocksToPromptText` performs, for the same reason: `sessions-logic.ts`'s `session/prompt` call takes a single `text` field (task #11's prompt-box shape), not a content-block array, and image/audio/resource blocks are not advertised in `promptCapabilities` below, so a well-behaved client won't send them. */
-function contentBlocksToPromptText(blocks: readonly acp.ContentBlock[]): string {
-  const lines: string[] = [];
-  for (const block of blocks) {
-    if (block.type === "text") {
-      lines.push(block.text);
-    } else if (block.type === "resource_link") {
-      lines.push(`[${block.name}](${block.uri})`);
-    }
-  }
-  return lines.join("\n");
 }
 
 /**
@@ -169,7 +169,13 @@ function relayPermissionRequestToConsumer(
 export function createConsumerAcpAgentApp(
   dbPromise: Promise<Database>,
   identityPromise: Promise<ConsumerAcpIdentity | null>,
+  diagnosticRequest?: Request,
+  authorizeCurrentConsumer?: (identity: ConsumerAcpIdentity) => Promise<boolean>,
 ): acp.AgentApp {
+  const diagnosticConnectionId = resolveAcpDiagnosticConnectionId(diagnosticRequest);
+  let elicitationCapabilities: acp.ClientCapabilities["elicitation"];
+  let resumeWithoutReplay = false;
+  let historyPages = false;
   async function requireIdentity(): Promise<ConsumerAcpIdentity> {
     const identity = await identityPromise;
     if (!identity) {
@@ -179,6 +185,26 @@ export function createConsumerAcpAgentApp(
           "Copy connection info).",
       );
     }
+    const db = await dbPromise;
+    const [active] = await db
+      .select({ id: acprouterConsumerApiKeys.id })
+      .from(acprouterConsumerApiKeys)
+      .innerJoin(acprouterAgents, eq(acprouterAgents.id, acprouterConsumerApiKeys.agentId))
+      .where(
+        and(
+          eq(acprouterConsumerApiKeys.id, identity.keyId),
+          eq(acprouterConsumerApiKeys.agentId, identity.agentId),
+          eq(acprouterAgents.ownerId, identity.ownerId),
+          isNull(acprouterConsumerApiKeys.revokedAt),
+          isNull(acprouterAgents.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (!active) throw new Error("Consumer authorization is no longer active.");
+    // Hosted grant/membership authority belongs to the host. Check it at
+    // control boundaries; streaming continues under the host's renewable lease.
+    if (authorizeCurrentConsumer && !(await authorizeCurrentConsumer(identity)))
+      throw new Error("Consumer enrollment authority is no longer active.");
     return identity;
   }
 
@@ -188,7 +214,9 @@ export function createConsumerAcpAgentApp(
     const identity = await requireIdentity();
     const db = await dbPromise;
     try {
-      return await runWithMemberContext({ db, ownerId: identity.ownerId }, () => fn(db, identity));
+      return await runWithAcpDiagnosticConnection(diagnosticConnectionId, () =>
+        runWithMemberContext({ db, ownerId: identity.ownerId }, () => fn(db, identity)),
+      );
     } catch (error) {
       // The ACP SDK masks ordinary errors as "Internal error". Our logic's
       // explicit public failures need actionable messages on this transport too.
@@ -202,107 +230,310 @@ export function createConsumerAcpAgentApp(
     identity: ConsumerAcpIdentity,
     sessionId: string,
   ): Promise<void> {
-    if ((await getSessionAgentId(db, sessionId)) !== identity.agentId) {
-      throw new Error("Session does not belong to this agent.");
+    const [session] = await db
+      .select({
+        agentId: acprouterAgentSessions.agentId,
+        consumerId: acprouterAgentSessions.consumerId,
+      })
+      .from(acprouterAgentSessions)
+      .where(eq(acprouterAgentSessions.id, sessionId))
+      .limit(1);
+    // Legacy unbound rows are not automatically claimed by a consumer that
+    // happens to know their ID. Dashboard-owned sessions remain dashboard-only.
+    if (session?.agentId !== identity.agentId || session.consumerId !== identity.keyId) {
+      throw new ORPCError("NOT_FOUND", { message: "Session is unavailable for this agent." });
     }
   }
 
   return acp
     .agent({ name: "acprouter" })
-    .onRequest(acp.methods.agent.initialize, async () => {
+    .onRequest(acp.methods.agent.initialize, async (ctx) => {
       await requireIdentity();
-      // Session restoration is implemented below. Prompt capabilities remain
-      // restricted to the content this consumer adapter actually forwards.
+      elicitationCapabilities = ctx.params.clientCapabilities?.elicitation;
+      const requested = ctx.params.clientCapabilities?._meta?.acprouter as
+        | { resumeWithoutReplay?: unknown; historyPage?: unknown }
+        | undefined;
+      resumeWithoutReplay = requested?.resumeWithoutReplay === 1;
+      historyPages = requested?.historyPage === 1;
+      // This declares relay transport support, not a native model guarantee.
+      // A bridged agent is spawned only at session/new, so new/load also carry
+      // its actual capabilities. Image dispatch requires that session's image:true.
       return {
         protocolVersion: acp.PROTOCOL_VERSION,
         agentCapabilities: {
           loadSession: true,
-          promptCapabilities: { image: false, audio: false, embeddedContext: false },
+          promptCapabilities: { image: true, audio: false, embeddedContext: false },
+          ...(resumeWithoutReplay || historyPages
+            ? {
+                _meta: {
+                  acprouter: {
+                    ...(resumeWithoutReplay ? { resumeWithoutReplay: 1 } : {}),
+                    ...(historyPages
+                      ? {
+                          historyPage: 1,
+                          cursorVersion: 1,
+                          sourceCoverage: "unknown",
+                          topology: "single-active-relay",
+                        }
+                      : {}),
+                  },
+                },
+              }
+            : {}),
         },
       };
     })
     .onRequest(acp.methods.agent.session.new, () =>
       withIdentity(async (db, identity) => {
-        const { sessionId } = await startAgentSession(db, identity.agentId);
-        return { sessionId };
+        const response = await startAgentSession(db, identity.agentId, {
+          consumerId: identity.keyId,
+        });
+        return {
+          sessionId: response.sessionId,
+          configOptions: response.configOptions,
+          modes: response.modes,
+          _meta: {
+            promptCapabilities: getSessionCapabilities(response.sessionId) ?? {},
+          },
+        };
       }),
     )
     .onRequest(acp.methods.agent.session.load, (ctx) =>
       withIdentity(async (db, identity) => {
-        await loadAgentSession(
+        await requireSession(db, identity, ctx.params.sessionId);
+        const requested = ctx.params._meta?.acprouter as { replayHistory?: unknown } | undefined;
+        const skipReplay =
+          historyPages || (resumeWithoutReplay && requested?.replayHistory === false);
+        const response = await loadAgentSession(
           db,
           {
             agentId: identity.agentId,
             sessionId: ctx.params.sessionId,
           },
           async () => {
+            if (skipReplay) return;
             await flushSessionEvents(ctx.params.sessionId);
-            for (const event of await listSessionEvents(db, ctx.params.sessionId)) {
-              if (event.type !== "session_update") continue;
-              await ctx.client.notify(acp.methods.client.session.update, {
-                sessionId: ctx.params.sessionId,
-                update: event.update,
+            const manifest = await getSessionHistoryManifest(db, ctx.params.sessionId);
+            if (manifest.retainedFromSeq > 1)
+              throw new ORPCError("PRECONDITION_FAILED", {
+                message:
+                  "HISTORY_GAP: negotiate historyPage to inspect the retained recovery cache.",
               });
+            const startedAt = Date.now();
+            let replayed = 0;
+            let totalBytes = 0;
+            let afterSeq = 0;
+            while (true) {
+              await requireIdentity();
+              await requireSession(db, identity, ctx.params.sessionId);
+              const page = await listSessionEventPage(
+                db,
+                ctx.params.sessionId,
+                afterSeq,
+                256,
+                manifest.throughSeq,
+              );
+              replayed += page.events.length;
+              totalBytes += Buffer.byteLength(JSON.stringify(page.events));
+              if (replayed > 5000 || totalBytes > 4 * 1024 * 1024 || Date.now() - startedAt > 10000)
+                throw new ORPCError("PRECONDITION_FAILED", {
+                  message:
+                    "HISTORY_CAPACITY: legacy replay exceeded its bounded budget. Negotiate historyPage.",
+                });
+              // A page query can outlive a revoke. Recheck before publishing
+              // its result; stream leases do not authorize another history page.
+              await requireIdentity();
+              await requireSession(db, identity, ctx.params.sessionId);
+              for (const event of page.events) {
+                if (event.type !== "session_update") continue;
+                await ctx.client.notify(acp.methods.client.session.update, {
+                  sessionId: ctx.params.sessionId,
+                  update: event.update,
+                });
+              }
+              if (page.nextAfterSeq === null) break;
+              afterSeq = page.nextAfterSeq;
             }
           },
         );
-        // This adapter does not implement mode/config setters. Exposing their
-        // descriptors would make clients render controls that cannot work.
-        return {};
+        return {
+          configOptions: response.configOptions,
+          modes: response.modes,
+          _meta: {
+            promptCapabilities: getSessionCapabilities(ctx.params.sessionId) ?? {},
+            ...(skipReplay
+              ? {
+                  acprouter: {
+                    replayHistory: false,
+                    ...(historyPages
+                      ? { history: await getSessionHistoryManifest(db, ctx.params.sessionId) }
+                      : {}),
+                  },
+                }
+              : {}),
+          },
+        };
+      }),
+    )
+    .onRequest(
+      "_acprouter/history/page",
+      z.object({
+        sessionId: z.string(),
+        cursor: z.string().max(4096).optional(),
+        limit: z.number().int().min(1).max(256).optional(),
+      }),
+      (ctx) =>
+        withIdentity(async (db, identity) => {
+          if (!historyPages) throw acp.RequestError.methodNotFound("_acprouter/history/page");
+          const params = ctx.params as { sessionId?: unknown; cursor?: unknown; limit?: unknown };
+          if (
+            typeof params.sessionId !== "string" ||
+            (params.cursor !== undefined && typeof params.cursor !== "string") ||
+            (params.limit !== undefined && typeof params.limit !== "number")
+          )
+            throw acp.RequestError.invalidParams();
+          await requireSession(db, identity, params.sessionId);
+          const result = await readSessionHistoryPage(db, {
+            sessionId: params.sessionId,
+            cursor: params.cursor as string | undefined,
+            limit: params.limit as number | undefined,
+          });
+          await requireIdentity();
+          await requireSession(db, identity, params.sessionId);
+          return result;
+        }),
+    )
+    .onRequest(acp.methods.agent.session.setConfigOption, (ctx) =>
+      withIdentity(async (db, identity) => {
+        await requireSession(db, identity, ctx.params.sessionId);
+        return setAgentSessionConfiguration(
+          db,
+          { ...ctx.params, agentId: identity.agentId, kind: "config" },
+          (update) =>
+            ctx.client.notify(acp.methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update,
+            }),
+        ) as Promise<acp.SetSessionConfigOptionResponse>;
+      }),
+    )
+    .onRequest(acp.methods.agent.session.setMode, (ctx) =>
+      withIdentity(async (db, identity) => {
+        await requireSession(db, identity, ctx.params.sessionId);
+        return setAgentSessionConfiguration(
+          db,
+          { ...ctx.params, agentId: identity.agentId, kind: "mode" },
+          (update) =>
+            ctx.client.notify(acp.methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update,
+            }),
+        );
       }),
     )
     .onRequest(acp.methods.agent.session.prompt, (ctx) =>
       withIdentity(async (db, identity) => {
         await requireSession(db, identity, ctx.params.sessionId);
-        const text = contentBlocksToPromptText(ctx.params.prompt);
+
+        const stopElicitation = registerSessionElicitationHandler(
+          ctx.params.sessionId,
+          async (request, context) => {
+            if (
+              (request.mode === "form" && !elicitationCapabilities?.form) ||
+              (request.mode === "url" && !elicitationCapabilities?.url) ||
+              !["form", "url"].includes(request.mode)
+            )
+              return { action: "decline" };
+            await requireIdentity();
+            await requireSession(db, identity, ctx.params.sessionId);
+            const response = await ctx.client.request("elicitation/create", request, {
+              cancellationSignal: context?.signal
+                ? AbortSignal.any([ctx.signal, context.signal])
+                : ctx.signal,
+            });
+            await requireIdentity();
+            await requireSession(db, identity, ctx.params.sessionId);
+            return response;
+          },
+          async (request, context) => {
+            await requireIdentity();
+            await requireSession(db, identity, ctx.params.sessionId);
+            const response = await ctx.client.request(
+              acp.methods.client.session.requestPermission,
+              request,
+              {
+                cancellationSignal: context?.signal
+                  ? AbortSignal.any([ctx.signal, context.signal])
+                  : ctx.signal,
+              },
+            );
+            await requireIdentity();
+            await requireSession(db, identity, ctx.params.sessionId);
+            const outcome = response.outcome;
+            if (
+              outcome.outcome === "selected" &&
+              !request.options.some((option) => option.optionId === outcome.optionId)
+            )
+              return { outcome: { outcome: "cancelled" } };
+            return response;
+          },
+        );
 
         let stopReason: acp.StopReason = "end_turn";
-        for await (const event of promptAgentSession(db, {
-          agentId: identity.agentId,
-          sessionId: ctx.params.sessionId,
-          text,
-        })) {
-          switch (event.type) {
-            case "session_update":
-              await ctx.client.notify(acp.methods.client.session.update, {
-                sessionId: ctx.params.sessionId,
-                update: event.update,
-              });
-              break;
-            case "permission_request":
-              relayPermissionRequestToConsumer(dbPromise, ctx.client, ctx.params.sessionId, event);
-              break;
-            case "permission_resolved":
-              // No ACP-native notification for this — it is purely dashboard
-              // display; the consumer already knows its own answer.
-              break;
-            case "note":
-              // Unreachable on this path in practice: notes only describe what
-              // happened to an attachment, and this relay forwards no
-              // attachments (`contentBlocksToPromptText` reduces the consumer's
-              // content blocks to text above). Even if one appeared, ACP has no
-              // notification for a client-side remark, and forwarding it as an
-              // `agent_message_chunk` would put the Router's words in the
-              // agent's mouth.
-              break;
-            case "turn_ended":
-              stopReason = event.stopReason;
-              break;
-            case "session_ended":
-              throw new Error(event.reason);
-            default: {
-              const exhaustive: never = event;
-              throw new Error(`unhandled session event: ${JSON.stringify(exhaustive)}`);
+        try {
+          for await (const event of promptAgentSession(db, {
+            agentId: identity.agentId,
+            sessionId: ctx.params.sessionId,
+            text: "",
+            prompt: ctx.params.prompt,
+          })) {
+            switch (event.type) {
+              case "session_update":
+                await ctx.client.notify(acp.methods.client.session.update, {
+                  sessionId: ctx.params.sessionId,
+                  update: event.update,
+                });
+                break;
+              case "permission_request":
+                relayPermissionRequestToConsumer(
+                  dbPromise,
+                  ctx.client,
+                  ctx.params.sessionId,
+                  event,
+                );
+                break;
+              case "permission_resolved":
+                // No ACP-native notification for this — it is purely dashboard
+                // display; the consumer already knows its own answer.
+                break;
+              case "note":
+                // Consumer content is validated before dispatch and never silently
+                // downgraded. Even if a dashboard-only note appeared, ACP has no
+                // notification for a client-side remark, and forwarding it as an
+                // `agent_message_chunk` would put the Router's words in the
+                // agent's mouth.
+                break;
+              case "turn_ended":
+                stopReason = event.stopReason;
+                break;
+              case "session_ended":
+                throw new Error(event.reason);
+              default: {
+                const exhaustive: never = event;
+                throw new Error(`unhandled session event: ${JSON.stringify(exhaustive)}`);
+              }
             }
           }
+          return { stopReason };
+        } finally {
+          stopElicitation();
         }
-        return { stopReason };
       }),
     )
     .onNotification(acp.methods.agent.session.cancel, (ctx) =>
       withIdentity(async (db, identity) => {
         await requireSession(db, identity, ctx.params.sessionId);
-        await endAgentSession(db, { agentId: identity.agentId, sessionId: ctx.params.sessionId });
+        await cancelAgentTurn(db, { agentId: identity.agentId, sessionId: ctx.params.sessionId });
       }),
     );
 }

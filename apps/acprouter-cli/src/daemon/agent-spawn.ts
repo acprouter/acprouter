@@ -21,6 +21,10 @@ export interface SpawnAndInitializeOptions {
     acp.RequestPermissionRequest,
     acp.RequestPermissionResponse
   >;
+  onElicitation?: acp.ClientRequestHandler<
+    acp.CreateElicitationRequest,
+    acp.CreateElicitationResponse
+  >;
 }
 
 export interface SpawnedAgent {
@@ -80,12 +84,15 @@ export async function spawnAndInitializeAgent(
       options.onRequestPermission,
     );
   }
+  if (options.onElicitation) {
+    clientApp = clientApp.onRequest("elicitation/create", options.onElicitation);
+  }
   const inner = clientApp.connect(streamFromChildProcess(child));
 
   try {
     const initializeResult = await inner.agent.request(acp.methods.agent.initialize, {
       protocolVersion: acp.PROTOCOL_VERSION,
-      clientCapabilities: {},
+      clientCapabilities: options.onElicitation ? { elicitation: { form: {}, url: {} } } : {},
     });
     return { registrySlug: options.registrySlug, spawnSpec, child, inner, initializeResult };
   } catch (error) {

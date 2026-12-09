@@ -16,7 +16,12 @@ import type { AgentPO } from "../schema/agents";
 import { acprouterAgents } from "../schema/agents";
 import { streamFromWebSocket } from "./acp-ws-stream";
 import { getAgentById } from "./agents-logic";
-import { getMachineBridge } from "./machine-bridge-registry";
+import { validateConsumerPrompt } from "./consumer-prompt-content";
+import {
+  beginMachineSessionCreation,
+  getMachineBridge,
+  rememberMachineSession,
+} from "./machine-bridge-registry";
 import { resolveRemoteAcpBearerToken } from "./remote-agent-credential";
 import {
   dialRemoteAcpSocket,
@@ -33,6 +38,12 @@ import {
   getSessionCapabilities,
   rememberSessionCapabilities,
 } from "./session-capabilities-registry";
+import {
+  collectSessionConfigurationUpdates,
+  getSessionConfiguration,
+  getSessionConfigurationRevisions,
+  rememberSessionConfiguration,
+} from "./session-config-registry";
 import { sweepAgentSessionEvents } from "./session-events-logic";
 import {
   answerSessionPermission,
@@ -62,17 +73,27 @@ interface ResolvedAgentConnection {
 }
 
 type GlobalWithSessionOperations = typeof globalThis & {
-  __acprouterSessionOperations?: Map<string, "prompt" | "load">;
+  __acprouterSessionOperations?: Map<string, "prompt" | "load" | "config">;
+  __acprouterCancelledLoads?: Set<string>;
 };
 
+function getCancelledLoads(): Set<string> {
+  const g = globalThis as GlobalWithSessionOperations;
+  g.__acprouterCancelledLoads ??= new Set();
+  return g.__acprouterCancelledLoads;
+}
+
 /** Loading must not suppress updates from an in-flight turn or replace its watcher. */
-function getSessionOperations(): Map<string, "prompt" | "load"> {
+function getSessionOperations(): Map<string, "prompt" | "load" | "config"> {
   const g = globalThis as GlobalWithSessionOperations;
   g.__acprouterSessionOperations ??= new Map();
   return g.__acprouterSessionOperations;
 }
 
-function beginSessionOperation(sessionId: string, operation: "prompt" | "load"): () => void {
+function beginSessionOperation(
+  sessionId: string,
+  operation: "prompt" | "load" | "config",
+): () => void {
   const operations = getSessionOperations();
   if (operations.has(sessionId)) {
     throw new ORPCError("PRECONDITION_FAILED", {
@@ -146,12 +167,20 @@ async function resolveConnectionForNewSession(
   }
 
   if (agent.kind === "remote-acp") {
-    const { connection, socket } = await dialRemoteAcpConnectionForSession(db, agent);
+    const { connection, socket, initializeResult } = await dialRemoteAcpConnectionForSession(
+      db,
+      agent,
+    );
     return {
       agent,
       connection,
-      onSessionCreated: (response) =>
-        registerRemoteSessionConnection(response.sessionId, connection, socket, response),
+      onSessionCreated: (response) => {
+        registerRemoteSessionConnection(response.sessionId, connection, socket, response);
+        rememberSessionCapabilities(
+          response.sessionId,
+          initializeResult.agentCapabilities?.promptCapabilities ?? null,
+        );
+      },
       onSessionCreateFailed: (error) => {
         connection.close(error);
         socket.close();
@@ -223,6 +252,7 @@ async function resolveConnectionForExistingSession(
       message: `"${agent.label}"'s machine has no live connection right now. Make sure the bridge is running and try again.`,
     });
   }
+  rememberMachineSession(agent.machineId, bridge.connection, sessionId);
   return { agent, connection: bridge.connection };
 }
 
@@ -333,9 +363,13 @@ async function dialRemoteAcpConnectionForSession(
 export async function startAgentSession(
   db: Database,
   agentId: string,
+  options: { consumerId?: string } = {},
 ): Promise<acp.NewSessionResponse> {
   const resolved = await resolveConnectionForNewSession(db, agentId);
   const { agent, connection } = resolved;
+  const finishSourceCreation = agent.machineId
+    ? beginMachineSessionCreation(agent.machineId, connection)
+    : undefined;
 
   let response: acp.NewSessionResponse;
   try {
@@ -345,10 +379,12 @@ export async function startAgentSession(
       _meta: { registrySlug: agent.registrySlug },
     });
   } catch (error) {
+    finishSourceCreation?.();
     resolved.onSessionCreateFailed(error);
     throw error;
   }
   resolved.onSessionCreated(response);
+  rememberSessionConfiguration(response.sessionId, response);
 
   // Registered BEFORE the lock+insert transaction below, not after: if
   // `removeAgent` wins the race (see that transaction's comment) and ends
@@ -379,6 +415,7 @@ export async function startAgentSession(
   // session yet (it hasn't been inserted), and never come back to end it —
   // leaving a live, usable session on an agent id the user already removed.
   // Same pattern as `consumer-api-keys-logic.ts`'s `mintConsumerApiKey`.
+  let sourcePersisted = false;
   try {
     await db.transaction(async (tx) => {
       const [stillActive] = await tx
@@ -405,11 +442,20 @@ export async function startAgentSession(
       await tx.insert(acprouterAgentSessions).values({
         id: response.sessionId,
         agentId: agent.id,
-        consumerId: null,
+        consumerId: options.consumerId ?? null,
         status: "active",
       });
     });
+    sourcePersisted = true;
   } catch (error) {
+    finishSourceCreation?.();
+    // A consumer session cannot be usable without its durable credential
+    // binding. Return failure instead of granting an unbound remote handle.
+    if (options.consumerId) {
+      resolved.onSessionCreateFailed(error);
+      forgetSessionCapabilities(response.sessionId);
+      throw error;
+    }
     if (error instanceof ORPCError && error.code === "NOT_FOUND") {
       resolved.onSessionCreateFailed(error);
       forgetSessionCapabilities(response.sessionId);
@@ -424,6 +470,7 @@ export async function startAgentSession(
       `[acprouter] failed to persist session row sessionId=${response.sessionId}: ${String(error)}`,
     );
   }
+  finishSourceCreation?.(sourcePersisted ? response.sessionId : undefined);
   void sweepAgentSessionEvents(db).catch((error: unknown) => {
     console.error(`[acprouter] retention sweep failed: ${String(error)}`);
   });
@@ -446,6 +493,11 @@ export async function loadAgentSession(
     async function checkStillUsable(): Promise<void> {
       try {
         await requireOwnedSession(db, input);
+        if (getCancelledLoads().has(input.sessionId)) {
+          throw new ORPCError("PRECONDITION_FAILED", {
+            message: "Session restore was cancelled. Reopen the saved session before continuing.",
+          });
+        }
       } catch (error) {
         // A cancel/removal can win while the actual session/load is awaiting
         // a spawned process. Cancel again now that the restored runtime exists.
@@ -457,6 +509,7 @@ export async function loadAgentSession(
       }
     }
     await checkStillUsable();
+    rememberSessionConfiguration(input.sessionId, response);
     await replay?.();
     await checkStillUsable();
     return response;
@@ -466,7 +519,10 @@ export async function loadAgentSession(
     if (agent.kind === "remote-acp") {
       const existing = getRemoteSessionConnection(input.sessionId);
       if (existing && existing.socket.readyState === 1) {
-        return await complete(existing.sessionResponse, existing.connection);
+        return await complete(
+          { ...existing.sessionResponse, ...getSessionConfiguration(input.sessionId) },
+          existing.connection,
+        );
       }
       if (existing) closeRemoteSessionConnection(input.sessionId);
 
@@ -532,7 +588,111 @@ export async function loadAgentSession(
       stopSuppression();
     }
   } finally {
+    getCancelledLoads().delete(input.sessionId);
     finish();
+  }
+}
+
+/** Change only advertised runtime configuration; never translate it into approval answers. */
+export async function setAgentSessionConfiguration(
+  db: Database,
+  input: { agentId: string; sessionId: string } & (
+    | ({ kind: "config" } & acp.SetSessionConfigOptionRequest)
+    | { kind: "mode"; modeId: string }
+  ),
+  onUpdate?: (update: acp.SessionUpdate) => Promise<void>,
+): Promise<acp.SetSessionConfigOptionResponse | acp.SetSessionModeResponse> {
+  // This reuses the existing safe restoration path (including replay suppression)
+  // for a reconnected bridge or a remote socket lost since the last consumer.
+  await loadAgentSession(db, input);
+  const finish = beginSessionOperation(input.sessionId, "config");
+  const observed = collectSessionConfigurationUpdates(input.sessionId);
+  try {
+    await requireOwnedSession(db, input);
+    const { connection } = await resolveConnectionForExistingSession(
+      db,
+      input.agentId,
+      input.sessionId,
+    );
+    const snapshot = getSessionConfiguration(input.sessionId);
+    const revisions = getSessionConfigurationRevisions(input.sessionId);
+    let response: acp.SetSessionConfigOptionResponse | acp.SetSessionModeResponse;
+    try {
+      if (input.kind === "config") {
+        const option = snapshot?.configOptions?.find((entry) => entry.id === input.configId);
+        const values =
+          option?.type === "select"
+            ? option.options.flatMap((entry) =>
+                "value" in entry ? [entry.value] : entry.options.map((item) => item.value),
+              )
+            : [];
+        if (
+          !option ||
+          (option.type === "boolean"
+            ? typeof input.value !== "boolean"
+            : typeof input.value !== "string" || !values.includes(input.value))
+        ) {
+          throw new ORPCError("BAD_REQUEST", {
+            message: "Choose a value advertised by this session's configuration.",
+          });
+        }
+        const configResponse = await connection.agent.request(
+          acp.methods.agent.session.setConfigOption,
+          {
+            sessionId: input.sessionId,
+            configId: input.configId,
+            ...(typeof input.value === "boolean"
+              ? { type: "boolean" as const, value: input.value }
+              : { value: input.value }),
+          },
+        );
+        if (getSessionConfigurationRevisions(input.sessionId).config === revisions.config) {
+          rememberSessionConfiguration(input.sessionId, {
+            ...getSessionConfiguration(input.sessionId),
+            configOptions: configResponse.configOptions,
+          });
+        }
+        response = {
+          ...configResponse,
+          configOptions:
+            getSessionConfiguration(input.sessionId)?.configOptions ?? configResponse.configOptions,
+        };
+      } else {
+        if (!snapshot?.modes?.availableModes.some((mode) => mode.id === input.modeId)) {
+          throw new ORPCError("BAD_REQUEST", {
+            message: "Choose a mode advertised by this session.",
+          });
+        }
+        response = await connection.agent.request(acp.methods.agent.session.setMode, {
+          sessionId: input.sessionId,
+          modeId: input.modeId,
+        });
+        if (getSessionConfigurationRevisions(input.sessionId).mode === revisions.mode) {
+          rememberSessionConfiguration(input.sessionId, {
+            ...getSessionConfiguration(input.sessionId),
+            modes: { ...snapshot.modes, currentModeId: input.modeId },
+          });
+        }
+      }
+    } catch (error) {
+      if (error instanceof acp.RequestError && error.code === -32601) {
+        throw new ORPCError("NOT_IMPLEMENTED", {
+          message:
+            "This agent or ACPRouter bridge does not support changing this session setting. Update the runtime and bridge.",
+        });
+      }
+      throw error;
+    }
+    await requireOwnedSession(db, input);
+    return response;
+  } finally {
+    try {
+      await flushSessionEvents(input.sessionId);
+      for (const update of observed.updates) await onUpdate?.(update);
+    } finally {
+      observed.stop();
+      finish();
+    }
   }
 }
 
@@ -571,6 +731,8 @@ export async function* promptAgentSession(
     sessionId: string;
     text: string;
     attachments?: PromptAttachmentInput[];
+    /** Consumer ACP content, kept in its original order after session negotiation. */
+    prompt?: readonly acp.ContentBlock[];
   },
 ): AsyncGenerator<AgentSessionStreamEventVO, void, void> {
   await requireOwnedSession(db, input);
@@ -597,7 +759,9 @@ export async function* promptAgentSession(
     getSessionCapabilities(input.sessionId) ??
     (agent.capabilities?.promptCapabilities as acp.PromptCapabilities | undefined) ??
     null;
-  const { prompt, notes } = buildPromptContent(input.text, input.attachments, promptCapabilities);
+  const { prompt, notes } = input.prompt
+    ? { prompt: validateConsumerPrompt(input.prompt, promptCapabilities), notes: [] }
+    : buildPromptContent(input.text, input.attachments, promptCapabilities);
   const finish = beginSessionOperation(input.sessionId, "prompt");
   try {
     await requireOwnedSession(db, input);
@@ -760,6 +924,11 @@ export async function cancelAgentTurn(
   input: { agentId: string; sessionId: string },
 ): Promise<{ ok: boolean }> {
   try {
+    await requireOwnedSession(db, input);
+    if (getSessionOperations().get(input.sessionId) === "load") {
+      getCancelledLoads().add(input.sessionId);
+      return { ok: true };
+    }
     const { connection } = await resolveConnectionForExistingSession(
       db,
       input.agentId,

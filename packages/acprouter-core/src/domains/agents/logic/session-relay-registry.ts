@@ -2,6 +2,7 @@ import type { AgentSessionStreamEventVO } from "@acprouter/contract";
 import type * as acp from "@agentclientprotocol/sdk";
 import { ORPCError } from "@orpc/server";
 import type { Database } from "../../../db";
+import { observeSessionConfigurationUpdate } from "./session-config-registry";
 import { appendSessionEvent, getSessionEventMaxSeq } from "./session-events-logic";
 import { markSessionFailed, markSessionIdle } from "./session-status-logic";
 
@@ -284,6 +285,7 @@ export function emitSessionUpdate(
   update: acp.SessionUpdate,
 ): void {
   if (getHistoryReplays().has(sessionId)) return;
+  observeSessionConfigurationUpdate(sessionId, update);
   const event: SessionStreamEvent = { type: "session_update", update };
   getRegistry().get(sessionId)?.queue?.push(event);
   persistEvent(dbPromise, sessionId, event);
@@ -334,6 +336,33 @@ export interface RequestSessionPermissionOptions {
   timeoutMs?: number;
   /** Best-effort side effect fired only on the TIMEOUT path (not on a real browser answer) — `machine-bridge-connection.ts` uses this to notify `session/cancel` to the spawned agent, so a permission request nobody answers doesn't just stop informing the browser while the agent keeps running unsupervised. */
   onTimeout?: () => void;
+}
+
+/** Preserve the recovery-cache audit events for native consumer RPC interactions. */
+export function recordConsumerPermissionRequest(
+  dbPromise: Promise<Database>,
+  request: acp.RequestPermissionRequest,
+): void {
+  const requestedAt = new Date();
+  persistEvent(dbPromise, request.sessionId, {
+    type: "permission_request",
+    toolCall: request.toolCall,
+    options: request.options,
+    requestedAt: requestedAt.toISOString(),
+    timeoutAt: new Date(requestedAt.getTime() + DEFAULT_PERMISSION_TIMEOUT_MS).toISOString(),
+  });
+}
+
+export function recordConsumerPermissionOutcome(
+  dbPromise: Promise<Database>,
+  sessionId: string,
+  response: acp.RequestPermissionResponse,
+): void {
+  if (response.outcome.outcome === "selected")
+    persistEvent(dbPromise, sessionId, {
+      type: "permission_resolved",
+      optionId: response.outcome.optionId,
+    });
 }
 
 /**

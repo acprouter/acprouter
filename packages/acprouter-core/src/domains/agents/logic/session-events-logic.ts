@@ -3,11 +3,13 @@ import {
   AgentSessionStreamEventVOSchema,
 } from "@acprouter/contract";
 import { ORPCError } from "@orpc/server";
-import { and, asc, count, desc, eq, gt, lt } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, lt, lte, sql } from "drizzle-orm";
 import { generateNanoID } from "openlib/nanoid";
 import type { Database } from "../../../db";
 import { acprouterAgentSessionEvents } from "../schema/agent-session-events";
+import { acprouterAgentSessions } from "../schema/agent-sessions";
 import { getAgentById } from "./agents-logic";
+import { decodeRouterHistoryCursor, encodeRouterHistoryCursor } from "./history-cursor";
 import { getSessionAgentId } from "./session-status-logic";
 
 /**
@@ -32,6 +34,10 @@ export async function appendSessionEvent(
     eventType: event.type,
     payload: event,
   });
+  await db
+    .update(acprouterAgentSessions)
+    .set({ eventHeadSeq: sql`greatest(${acprouterAgentSessions.eventHeadSeq}, ${seq})` })
+    .where(eq(acprouterAgentSessions.id, sessionId));
 }
 
 /** Seeds the relay's counter when an existing session survives a Router restart. */
@@ -42,7 +48,12 @@ export async function getSessionEventMaxSeq(db: Database, sessionId: string): Pr
     .where(eq(acprouterAgentSessionEvents.sessionId, sessionId))
     .orderBy(desc(acprouterAgentSessionEvents.seq))
     .limit(1);
-  return row?.seq ?? 0;
+  const [session] = await db
+    .select({ seq: acprouterAgentSessions.eventHeadSeq })
+    .from(acprouterAgentSessions)
+    .where(eq(acprouterAgentSessions.id, sessionId))
+    .limit(1);
+  return Math.max(row?.seq ?? 0, session?.seq ?? 0);
 }
 
 /**
@@ -70,12 +81,180 @@ export async function listSessionEvents(
     });
   }
 
-  const rows = await db
-    .select()
+  const page = await listSessionEventPage(db, sessionId, 0, 256);
+  if (page.nextAfterSeq !== null)
+    throw new ORPCError("PRECONDITION_FAILED", {
+      message: "History requires bounded historyPage pagination.",
+    });
+  if (!(await getAgentById(db, agentId))) throw new ORPCError("NOT_FOUND");
+  return page.events;
+}
+
+/** Read the Router recovery cache in bounded keyset pages. Product history is
+ * owned by Buda; this helper exists only for a reconnecting ACP consumer and
+ * never issues an unbounded journal query. */
+export async function listSessionEventPage(
+  db: Database,
+  sessionId: string,
+  afterSeq = 0,
+  limit = 256,
+  throughSeq?: number,
+): Promise<{
+  events: AgentSessionStreamEventVO[];
+  nextAfterSeq: number | null;
+  sequences: number[];
+}> {
+  if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || !Number.isFinite(limit))
+    throw new ORPCError("BAD_REQUEST", { message: "Invalid history page boundary." });
+  const boundedLimit = Math.min(Math.max(Math.floor(limit), 1), 256);
+  const candidates = await db
+    .select({
+      seq: acprouterAgentSessionEvents.seq,
+      bytes: sql<number>`octet_length(${acprouterAgentSessionEvents.payload}::text) + 1024`,
+    })
+    .from(acprouterAgentSessionEvents)
+    .where(
+      and(
+        eq(acprouterAgentSessionEvents.sessionId, sessionId),
+        gt(acprouterAgentSessionEvents.seq, afterSeq),
+        ...(throughSeq === undefined ? [] : [lte(acprouterAgentSessionEvents.seq, throughSeq)]),
+      ),
+    )
+    .orderBy(asc(acprouterAgentSessionEvents.seq))
+    .limit(boundedLimit + 1);
+  let total = 2048;
+  let end = afterSeq;
+  let n = 0;
+  for (const candidate of candidates.slice(0, boundedLimit)) {
+    if (total + candidate.bytes > 256 * 1024) {
+      if (n === 0)
+        throw new ORPCError("PRECONDITION_FAILED", {
+          message: `HISTORY_RECORD_TOO_LARGE: recovery record ${candidate.seq} requires explicit source recovery.`,
+        });
+      break;
+    }
+    total += candidate.bytes;
+    end = candidate.seq;
+    n++;
+  }
+  const rows = n
+    ? await db
+        .select({
+          seq: acprouterAgentSessionEvents.seq,
+          payload: acprouterAgentSessionEvents.payload,
+        })
+        .from(acprouterAgentSessionEvents)
+        .where(
+          and(
+            eq(acprouterAgentSessionEvents.sessionId, sessionId),
+            gt(acprouterAgentSessionEvents.seq, afterSeq),
+            lte(acprouterAgentSessionEvents.seq, end),
+          ),
+        )
+        .orderBy(asc(acprouterAgentSessionEvents.seq))
+        .limit(n)
+    : [];
+  let expected = afterSeq + 1;
+  for (const row of rows) {
+    if (row.seq !== expected++)
+      throw new ORPCError("PRECONDITION_FAILED", {
+        message: "HISTORY_GAP: the Router cache has a missing sequence.",
+      });
+  }
+  return {
+    events: rows.map((row) => AgentSessionStreamEventVOSchema.parse(row.payload)),
+    sequences: rows.map((row) => row.seq),
+    nextAfterSeq: candidates.length > rows.length ? (rows.at(-1)?.seq ?? null) : null,
+  };
+}
+
+export async function getSessionHistoryManifest(db: Database, sessionId: string) {
+  const [session] = await db
+    .select({
+      createdAt: acprouterAgentSessions.createdAt,
+      retained: acprouterAgentSessions.retainedFromSeq,
+    })
+    .from(acprouterAgentSessions)
+    .where(eq(acprouterAgentSessions.id, sessionId))
+    .limit(1);
+  if (!session) throw new ORPCError("NOT_FOUND");
+  const [first] = await db
+    .select({ seq: acprouterAgentSessionEvents.seq })
     .from(acprouterAgentSessionEvents)
     .where(eq(acprouterAgentSessionEvents.sessionId, sessionId))
-    .orderBy(asc(acprouterAgentSessionEvents.seq));
-  return rows.map((row) => AgentSessionStreamEventVOSchema.parse(row.payload));
+    .orderBy(asc(acprouterAgentSessionEvents.seq))
+    .limit(1);
+  const head = await getSessionEventMaxSeq(db, sessionId);
+  return {
+    version: 1 as const,
+    generation: session.createdAt.toISOString(),
+    retainedFromSeq: Math.max(session.retained, first?.seq ?? head + 1),
+    throughSeq: head,
+    coverage: first?.seq === 1 ? ("unknown" as const) : ("gap" as const),
+    sourceCoverage: "unknown" as const,
+    storage: "retention-cache" as const,
+  };
+}
+
+export async function readSessionHistoryPage(
+  db: Database,
+  input: { sessionId: string; cursor?: string; limit?: number },
+) {
+  const manifest = await getSessionHistoryManifest(db, input.sessionId);
+  const cursor = input.cursor
+    ? decodeRouterHistoryCursor(input.cursor)
+    : {
+        v: 1 as const,
+        sessionId: input.sessionId,
+        generation: manifest.generation,
+        retainedFromSeq: manifest.retainedFromSeq,
+        throughSeq: manifest.throughSeq,
+        afterSeq: Math.max(0, manifest.retainedFromSeq - 1),
+      };
+  if (
+    cursor.sessionId !== input.sessionId ||
+    cursor.generation !== manifest.generation ||
+    cursor.throughSeq > manifest.throughSeq ||
+    cursor.afterSeq > cursor.throughSeq
+  )
+    throw new ORPCError("BAD_REQUEST", {
+      message: "HISTORY_CURSOR_INVALID: mismatched session, generation or future cursor.",
+    });
+  if (
+    cursor.retainedFromSeq !== manifest.retainedFromSeq ||
+    cursor.afterSeq < manifest.retainedFromSeq - 1
+  )
+    throw new ORPCError("PRECONDITION_FAILED", {
+      message: "HISTORY_GAP: the Router recovery cache was pruned.",
+    });
+  const page = await listSessionEventPage(
+    db,
+    input.sessionId,
+    cursor.afterSeq,
+    input.limit ?? 128,
+    cursor.throughSeq,
+  );
+  return {
+    ...manifest,
+    throughSeq: cursor.throughSeq,
+    events: page.events,
+    sequences: page.sequences,
+    nextCursor:
+      page.nextAfterSeq === null
+        ? null
+        : encodeRouterHistoryCursor({ ...cursor, afterSeq: page.nextAfterSeq }),
+  };
+}
+
+export async function readOwnedSessionHistoryPage(
+  db: Database,
+  input: { sessionId: string; cursor?: string; limit?: number },
+) {
+  const agentId = await getSessionAgentId(db, input.sessionId);
+  if (!agentId || !(await getAgentById(db, agentId))) throw new ORPCError("NOT_FOUND");
+  const result = await readSessionHistoryPage(db, input);
+  if (!(await getAgentById(db, agentId))) throw new ORPCError("NOT_FOUND");
+  return result;
 }
 
 /**
@@ -115,20 +294,25 @@ export interface RetentionSweepResult {
  */
 export async function sweepAgentSessionEvents(db: Database): Promise<RetentionSweepResult> {
   const cutoff = new Date(Date.now() - RETENTION_WINDOW_MS);
-  // `.returning()` with no field selection, not `.returning({ id: ... })` —
-  // `Database` is a union of the pglite and postgres-js drivers, and only
-  // the zero-arg overload type-checks across both members of that union.
-  // Whole rows back is fine here; only `.length` is used.
-  const deletedByAge = await db
+  // Aggregate counts stay in SQL; deleted JSONB payloads never enter memory.
+  const [ageCount] = await db
+    .select({ total: count() })
+    .from(acprouterAgentSessionEvents)
+    .where(lt(acprouterAgentSessionEvents.createdAt, cutoff));
+  // Raw SQL bypasses the timestamp column encoder; postgres.js needs its serialized value.
+  await db.execute(
+    sql`update acprouter_agent_sessions s set retained_from_seq=greatest(s.retained_from_seq,d.seq+1), event_head_seq=greatest(s.event_head_seq,d.seq) from (select session_id,max(seq) as seq from acprouter_agent_session_events where created_at < ${cutoff.toISOString()} group by session_id) d where s.id=d.session_id`,
+  );
+  await db
     .delete(acprouterAgentSessionEvents)
-    .where(lt(acprouterAgentSessionEvents.createdAt, cutoff))
-    .returning();
+    .where(lt(acprouterAgentSessionEvents.createdAt, cutoff));
 
   const overflowing = await db
     .select({ sessionId: acprouterAgentSessionEvents.sessionId, total: count() })
     .from(acprouterAgentSessionEvents)
     .groupBy(acprouterAgentSessionEvents.sessionId)
-    .having(gt(count(), MAX_EVENTS_PER_SESSION));
+    .having(gt(count(), MAX_EVENTS_PER_SESSION))
+    .limit(256);
 
   let deletedByCap = 0;
   for (const { sessionId } of overflowing) {
@@ -139,17 +323,29 @@ export async function sweepAgentSessionEvents(db: Database): Promise<RetentionSw
       .orderBy(desc(acprouterAgentSessionEvents.seq))
       .limit(MAX_EVENTS_PER_SESSION);
     const minKeptSeq = Math.min(...kept.map((row) => row.seq));
-    const removed = await db
+    await db
+      .update(acprouterAgentSessions)
+      .set({ retainedFromSeq: minKeptSeq })
+      .where(eq(acprouterAgentSessions.id, sessionId));
+    const [removed] = await db
+      .select({ total: count() })
+      .from(acprouterAgentSessionEvents)
+      .where(
+        and(
+          eq(acprouterAgentSessionEvents.sessionId, sessionId),
+          lt(acprouterAgentSessionEvents.seq, minKeptSeq),
+        ),
+      );
+    await db
       .delete(acprouterAgentSessionEvents)
       .where(
         and(
           eq(acprouterAgentSessionEvents.sessionId, sessionId),
           lt(acprouterAgentSessionEvents.seq, minKeptSeq),
         ),
-      )
-      .returning();
-    deletedByCap += removed.length;
+      );
+    deletedByCap += removed?.total ?? 0;
   }
 
-  return { deletedByAge: deletedByAge.length, deletedByCap };
+  return { deletedByAge: ageCount?.total ?? 0, deletedByCap };
 }

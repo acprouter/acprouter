@@ -5,6 +5,18 @@
   "description": "Open-source utility library for busabase and openbuda apps",
   "type": "module",
   "exports": {
+    "./model-provider-logos": {
+      "types": "./model-provider-logos.ts",
+      "default": "./model-provider-logos.ts"
+    },
+    "./ui/model-provider-icons": {
+      "types": "./ui/model-provider-icons.tsx",
+      "default": "./ui/model-provider-icons.tsx"
+    },
+    "./ui/segmented-control": {
+      "types": "./ui/segmented-control.tsx",
+      "default": "./ui/segmented-control.tsx"
+    },
     "./cors": {
       "types": "./cors/index.ts",
       "default": "./cors/index.ts"
@@ -20,6 +32,10 @@
     "./i18n": {
       "types": "./i18n/index.ts",
       "default": "./i18n/index.ts"
+    },
+    "./i18n/unknown-lang-entries": {
+      "types": "./i18n/unknown-lang-entries.ts",
+      "default": "./i18n/unknown-lang-entries.ts"
     },
     "./i18n/i18n": {
       "types": "./i18n/i18n.ts",
@@ -57,6 +73,14 @@
       "types": "./seo/llms-routes.ts",
       "default": "./seo/llms-routes.ts"
     },
+    "./seo/markdown-request": {
+      "types": "./seo/markdown-request.ts",
+      "default": "./seo/markdown-request.ts"
+    },
+    "./seo/remark-llms-images": {
+      "types": "./seo/remark-llms-images.ts",
+      "default": "./seo/remark-llms-images.ts"
+    },
     "./cache": {
       "types": "./cache/index.ts",
       "default": "./cache/index.ts"
@@ -65,9 +89,21 @@
       "types": "./cache/types.ts",
       "default": "./cache/types.ts"
     },
+    "./health/deep-health-check": {
+      "types": "./health/deep-health-check.ts",
+      "default": "./health/deep-health-check.ts"
+    },
+    "./health/probes": {
+      "types": "./health/probes.ts",
+      "default": "./health/probes.ts"
+    },
     "./auth/better-auth-rate-limit": {
       "types": "./auth/better-auth-rate-limit.ts",
       "default": "./auth/better-auth-rate-limit.ts"
+    },
+    "./auth/client-ip": {
+      "types": "./auth/client-ip.ts",
+      "default": "./auth/client-ip.ts"
     },
     "./storage": {
       "types": "./storage/index.ts",
@@ -81,6 +117,14 @@
       "types": "./storage/types.ts",
       "default": "./storage/types.ts"
     },
+    "./storage/user-content-headers": {
+      "types": "./storage/user-content-headers.ts",
+      "default": "./storage/user-content-headers.ts"
+    },
+    "./storage/content-sniff": {
+      "types": "./storage/content-sniff.ts",
+      "default": "./storage/content-sniff.ts"
+    },
     "./ui/LanguageSwitcher": {
       "types": "./ui/LanguageSwitcher.tsx",
       "default": "./ui/LanguageSwitcher.tsx"
@@ -92,6 +136,10 @@
     "./ui/avatar-upload": {
       "types": "./ui/avatar-upload.tsx",
       "default": "./ui/avatar-upload.tsx"
+    },
+    "./ui/cropped-upload-file": {
+      "types": "./ui/cropped-upload-file.ts",
+      "default": "./ui/cropped-upload-file.ts"
     },
     "./ui/dashboard": {
       "types": "./ui/dashboard/index.ts",
@@ -112,6 +160,10 @@
     "./ui/nprogress": {
       "types": "./ui/nprogress/index.ts",
       "default": "./ui/nprogress/index.ts"
+    },
+    "./utils/markdown-preview": {
+      "types": "./utils/markdown-preview.ts",
+      "default": "./utils/markdown-preview.ts"
     },
     "./utils/time": {
       "types": "./utils/time.ts",
@@ -147,10 +199,14 @@
     "fumadocs-ui": "16.14.5",
     "kui": "workspace:*",
     "lmdb": "^3.5.1",
+    "mdast-util-from-markdown": "2.0.3",
+    "mdast-util-mdx-jsx": "3.2.0",
+    "micromark-extension-mdx-jsx": "3.0.2",
     "mime-types": "^2.1.35",
     "nanoid": "^5.1.5",
     "negotiator": "^0.6.3",
     "nprogress": "^0.2.0",
+    "parse5": "7.3.0",
     "postgres": "^3.4.6",
     "react-easy-crop": "^5.5.6",
     "redis": "^5.10.0",

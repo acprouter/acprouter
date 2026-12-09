@@ -11,9 +11,13 @@ import {
 } from "../../../db/schema";
 import {
   appendSessionEvent,
+  getSessionEventMaxSeq,
+  getSessionHistoryManifest,
+  listSessionEventPage,
   listSessionEvents,
   MAX_EVENTS_PER_SESSION,
   RETENTION_WINDOW_MS,
+  readSessionHistoryPage,
   sweepAgentSessionEvents,
 } from "./session-events-logic";
 import { insertActiveSession } from "./session-status-logic";
@@ -144,6 +148,26 @@ describe("session-events-logic", () => {
     ]);
   });
 
+  it("reads the Router recovery cache in bounded keyset pages", async () => {
+    const sessionId = await createSession();
+    for (let seq = 1; seq <= 300; seq += 1) {
+      await appendSessionEvent(db, sessionId, seq, {
+        type: "session_update",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "x" } },
+      });
+    }
+
+    const first = await listSessionEventPage(db, sessionId, 0, 128);
+    expect(first.events).toHaveLength(128);
+    expect(first.nextAfterSeq).toBe(128);
+    const second = await listSessionEventPage(db, sessionId, first.nextAfterSeq ?? 0, 128);
+    expect(second.events).toHaveLength(128);
+    expect(second.nextAfterSeq).toBe(256);
+    const third = await listSessionEventPage(db, sessionId, second.nextAfterSeq ?? 0, 128);
+    expect(third.events).toHaveLength(44);
+    expect(third.nextAfterSeq).toBeNull();
+  });
+
   it("the unique (sessionId, seq) index rejects a real seq collision — proves seq really is the identity of an event, not just a display field", async () => {
     const sessionId = await createSession();
     await appendSessionEvent(db, sessionId, 1, { type: "turn_ended", stopReason: "end_turn" });
@@ -190,6 +214,36 @@ describe("session-events-logic", () => {
     });
   });
 
+  it("freezes opaque recovery cursors and exposes retention gaps without resetting sequence", async () => {
+    const sessionId = await createSession();
+    for (let seq = 1; seq <= 5; seq++)
+      await appendSessionEvent(db, sessionId, seq, { type: "turn_ended", stopReason: "end_turn" });
+    const first = await readSessionHistoryPage(db, { sessionId, limit: 2 });
+    await appendSessionEvent(db, sessionId, 6, { type: "turn_ended", stopReason: "end_turn" });
+    const next = await readSessionHistoryPage(db, {
+      sessionId,
+      cursor: first.nextCursor ?? undefined,
+      limit: 256,
+    });
+    expect(next.throughSeq).toBe(5);
+    expect(next.sequences).toEqual([3, 4, 5]);
+    const other = await createSession();
+    await expect(
+      readSessionHistoryPage(db, { sessionId: other, cursor: first.nextCursor ?? undefined }),
+    ).rejects.toThrow("HISTORY_CURSOR_INVALID");
+    await db
+      .update(acprouterAgentSessionEvents)
+      .set({ createdAt: new Date(Date.now() - RETENTION_WINDOW_MS - 1000) })
+      .where(eq(acprouterAgentSessionEvents.sessionId, sessionId));
+    await sweepAgentSessionEvents(db);
+    const manifest = await getSessionHistoryManifest(db, sessionId);
+    expect(manifest).toMatchObject({ coverage: "gap", throughSeq: 6, retainedFromSeq: 7 });
+    expect(await getSessionEventMaxSeq(db, sessionId)).toBe(6);
+    await expect(
+      readSessionHistoryPage(db, { sessionId, cursor: first.nextCursor ?? undefined }),
+    ).rejects.toThrow("HISTORY_GAP");
+  });
+
   describe("sweepAgentSessionEvents", () => {
     it("deletes rows older than the retention window and leaves recent rows untouched, using real backdated createdAt values", async () => {
       const sessionId = await createSession();
@@ -221,8 +275,10 @@ describe("session-events-logic", () => {
       const result = await sweepAgentSessionEvents(db);
       expect(result.deletedByAge).toBeGreaterThanOrEqual(1);
 
-      const remaining = await listSessionEvents(db, sessionId);
-      expect(remaining).toHaveLength(1);
+      await expect(listSessionEvents(db, sessionId)).rejects.toThrow("HISTORY_GAP");
+      const remaining = await readSessionHistoryPage(db, { sessionId });
+      expect(remaining.events).toHaveLength(1);
+      expect(remaining.coverage).toBe("gap");
 
       const idsById = await db
         .select({ id: acprouterAgentSessionEvents.id })
@@ -253,7 +309,17 @@ describe("session-events-logic", () => {
       const result = await sweepAgentSessionEvents(db);
       expect(result.deletedByCap).toBe(25);
 
-      const remaining = await listSessionEvents(db, sessionId);
+      await expect(listSessionEvents(db, sessionId)).rejects.toMatchObject({
+        code: "PRECONDITION_FAILED",
+      });
+      const remaining = [];
+      let cursor: string | undefined;
+      while (true) {
+        const page = await readSessionHistoryPage(db, { sessionId, cursor, limit: 256 });
+        remaining.push(...page.events);
+        if (!page.nextCursor) break;
+        cursor = page.nextCursor;
+      }
       expect(remaining).toHaveLength(MAX_EVENTS_PER_SESSION);
 
       // The oldest 25 (seq 1..25) are the ones that should be gone — the

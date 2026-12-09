@@ -66,6 +66,9 @@ export const agentsRouter = os.router({
     cancelTurn: os.sessions.cancelTurn.handler(({ context, input }) =>
       sessionsLogic.cancelAgentTurn(context.db, input),
     ),
+    historyPage: os.sessions.historyPage.handler(({ context, input }) =>
+      sessionEventsLogic.readOwnedSessionHistoryPage(context.db, input),
+    ),
     history: os.sessions.history.handler(({ context, input }) =>
       sessionEventsLogic.listSessionEvents(context.db, input.sessionId),
     ),

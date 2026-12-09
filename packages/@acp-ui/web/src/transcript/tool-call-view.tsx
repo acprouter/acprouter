@@ -1,96 +1,310 @@
 "use client";
 
-import { Tool, ToolContent, ToolHeader, ToolInput, ToolOutput } from "kui/ai-elements/tool";
-import { Badge } from "kui/badge";
-import { CollapsibleTrigger } from "kui/collapsible";
+import type { AcpToolCallBlock } from "@acp-ui/core/reduce";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "kui/collapsible";
 import {
-  CheckCircleIcon,
+  CheckIcon,
   ChevronDownIcon,
+  CircleAlertIcon,
   CircleIcon,
-  ClockIcon,
-  WrenchIcon,
+  LoaderCircleIcon,
+  SquareIcon,
   XCircleIcon,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { useState } from "react";
+import { AcpToolContentView } from "./content-view";
 import type { AcpToolCallViewProps } from "./slots";
+import { parentToolCallId } from "./tool-parent";
 import { type KuiToolState, kuiToolState } from "./tool-status";
 
-const statusIcons: Record<KuiToolState, ReactNode> = {
-  "input-streaming": <CircleIcon className="size-4" />,
-  "input-available": <ClockIcon className="size-4 animate-pulse" />,
-  "output-available": <CheckCircleIcon className="size-4 text-green-600" />,
-  "output-error": <XCircleIcon className="size-4 text-red-600" />,
+const defaultStatusLabels: Record<KuiToolState, string> = {
+  "input-streaming": "Pending",
+  "input-available": "Running",
+  "output-available": "Completed",
+  "output-error": "Error",
 };
+const kindLabels: Record<NonNullable<AcpToolCallBlock["toolKind"]>, string> = {
+  read: "Read",
+  edit: "Edit",
+  delete: "Delete",
+  move: "Move",
+  search: "Search",
+  execute: "Shell",
+  think: "Think",
+  fetch: "Fetch",
+  switch_mode: "Mode",
+  other: "Tool",
+};
+const previewLength = 240;
+const inputFields = [
+  ["command", "Command"],
+  ["cmd", "Command"],
+  ["script", "Command"],
+  ["file_path", "Path"],
+  ["path", "Path"],
+  ["query", "Query"],
+  ["pattern", "Pattern"],
+  ["url", "URL"],
+] as const;
+const surfaceClass =
+  "max-h-68 overflow-auto whitespace-pre-wrap break-words rounded-md border-0 bg-muted/40 px-3 py-2 font-mono text-xs leading-relaxed shadow-none";
 
-/**
- * One tool call, collapsed into a single row that updates in place.
- *
- * The core keys tool calls by `toolCallId`, so the `tool_call` plus its stream
- * of `tool_call_update`s arrive here as one block whose status changes — rather
- * than as the up-to-six identical rows the flat-text implementation produced.
- *
- * The header stays a single compact row regardless of payload; `rawInput`/
- * `rawOutput` only add an expandable `ToolContent` when at least one is
- * present, so a call with no rich detail data (most ACP agents, today) renders
- * exactly as it did before this existed.
- */
-export function AcpToolCallView({ block, statusLabels }: AcpToolCallViewProps) {
+/** Read only a bounded scalar preview; never stringify a closed tool's payload. */
+function toolSummary(block: AcpToolCallBlock): string {
+  const input = block.rawInput;
+  if (typeof input === "string") return preview(input);
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    const fields = input as Record<string, unknown>;
+    for (const [key] of inputFields)
+      if (typeof fields[key] === "string" && fields[key]) return preview(fields[key]);
+  }
+  return preview(block.title);
+}
+function preview(value: string): string {
+  const bounded = value.slice(0, previewLength);
+  return `${bounded.replace(/\s+/gu, " ").trim()}${value.length > previewLength ? "…" : ""}`;
+}
+
+/** A compact, closed row; opening it mounts the original native details on demand. */
+export function AcpToolCallView({
+  block,
+  statusLabels,
+  outcomeLabels,
+  resolveResource,
+  resourceLabels,
+}: AcpToolCallViewProps) {
+  const [open, setOpen] = useState(false);
   const state = kuiToolState(block.status);
-  const statusLabel = statusLabels?.[state];
-  // ACP uses `null` to explicitly clear a patch field. Keep that distinction
-  // in the reducer, but do not turn a cleared value into an empty disclosure.
-  const hasInput = block.rawInput !== undefined && block.rawInput !== null;
-  const hasOutput = block.rawOutput !== undefined && block.rawOutput !== null;
-  const isError = block.status === "failed";
+  const statusLabel =
+    block.outcome === "cancelled"
+      ? (outcomeLabels?.cancelled ?? "Stopped")
+      : block.outcome === "interrupted"
+        ? (outcomeLabels?.interrupted ?? "Interrupted")
+        : (statusLabels?.[state] ?? defaultStatusLabels[state]);
+  const StatusIcon =
+    block.outcome === "cancelled"
+      ? SquareIcon
+      : block.outcome === "interrupted"
+        ? CircleAlertIcon
+        : block.status === "in_progress"
+          ? LoaderCircleIcon
+          : block.status === "completed"
+            ? CheckIcon
+            : block.status === "failed"
+              ? XCircleIcon
+              : CircleIcon;
+  const kindLabel = block.name ? preview(block.name) : kindLabels[block.toolKind ?? "other"];
+  const summary = toolSummary(block);
   return (
-    <Tool data-testid="acp-tool-call">
-      {statusLabel ? (
-        <CollapsibleTrigger className="flex w-full items-center justify-between gap-4 p-3">
-          <div className="flex items-center gap-2">
-            <WrenchIcon className="size-4 text-muted-foreground" />
-            <span className="font-medium text-sm">{block.title ?? block.toolKind ?? "tool"}</span>
-            <Badge className="gap-1.5 rounded-full text-xs" variant="secondary">
-              {statusIcons[state]}
-              {statusLabel}
-            </Badge>
-          </div>
-          <ChevronDownIcon className="size-4 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
-        </CollapsibleTrigger>
-      ) : (
-        <ToolHeader
-          // ACP's dynamic tool name is used only when no agent-authored title exists.
-          type="dynamic-tool"
-          toolName={block.toolKind ?? "tool"}
-          title={block.title}
-          state={state}
+    <Collapsible
+      open={open}
+      onOpenChange={setOpen}
+      className="group/tool-call not-prose w-full min-w-0 max-w-full"
+      data-testid="acp-tool-call"
+      data-tool-call-id={block.id}
+      data-parent-tool-call-id={parentToolCallId(block)}
+    >
+      <CollapsibleTrigger
+        data-testid="acp-tool-call-trigger"
+        className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-left outline-none transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+      >
+        <span
+          data-testid="acp-tool-status"
+          role="status"
+          aria-label={statusLabel}
+          title={statusLabel}
+          className={`flex size-4 shrink-0 items-center justify-center ${block.status === "failed" && !block.outcome ? "text-destructive" : "text-muted-foreground"}`}
+        >
+          <StatusIcon
+            aria-hidden="true"
+            className={
+              block.status === "in_progress" && !block.outcome
+                ? "size-3 animate-spin motion-reduce:animate-none"
+                : "size-3"
+            }
+          />
+          <span className="sr-only">{statusLabel}</span>
+        </span>
+        <span
+          data-testid="acp-tool-kind"
+          className="max-w-24 shrink-0 truncate font-medium text-[13px] text-muted-foreground"
+        >
+          {kindLabel}
+          {summary ? ":" : ""}
+        </span>
+        <span
+          data-testid="acp-tool-summary"
+          className="min-w-0 truncate font-mono text-[11px] text-muted-foreground/70"
+        >
+          {summary}
+        </span>
+        <ChevronDownIcon
+          aria-hidden="true"
+          className="size-3 shrink-0 text-muted-foreground/60 transition-transform group-data-[state=open]/tool-call:rotate-180 motion-reduce:transition-none"
         />
+      </CollapsibleTrigger>
+      {open && (
+        <CollapsibleContent
+          data-testid="acp-tool-details"
+          className="min-w-0 max-w-full space-y-3 py-2 pl-6 pr-1 text-sm [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:whitespace-pre-wrap [&_pre]:[overflow-wrap:anywhere]"
+        >
+          <ToolDetails
+            block={block}
+            resolveResource={resolveResource}
+            resourceLabels={resourceLabels}
+          />
+        </CollapsibleContent>
       )}
-      {(hasInput || hasOutput) && (
-        <ToolContent>
-          {hasInput && <ToolInput data-testid="acp-tool-input" input={block.rawInput} />}
-          {hasOutput && (
-            <ToolOutput
-              data-testid="acp-tool-output"
-              errorText={isError ? describeError(block.rawOutput) : undefined}
-              output={isError ? undefined : block.rawOutput}
-            />
-          )}
-        </ToolContent>
-      )}
-    </Tool>
+    </Collapsible>
   );
 }
 
-/**
- * ACP's `rawOutput` on a failed call is `unknown` — often a string, sometimes
- * a structured error object. `ToolOutput.errorText` renders as plain text, so
- * anything non-string is stringified rather than dropped.
- */
-function describeError(rawOutput: unknown): string {
-  if (typeof rawOutput === "string") return rawOutput;
+function ToolDetails({ block, resolveResource, resourceLabels }: AcpToolCallViewProps) {
+  const [rawOpen, setRawOpen] = useState(false);
+  const hasContent = Boolean(block.content?.length);
+  const hasInput = block.rawInput !== undefined;
+  const hasOutput = block.rawOutput !== undefined;
+  const isError = block.status === "failed";
+  const input = inputDetail(block.rawInput, block.toolKind === "execute");
+  const output = outputText(block.rawOutput);
+  return (
+    <>
+      {Boolean(block.locations?.length) && (
+        <ul
+          className="space-y-1 font-mono text-xs text-muted-foreground"
+          data-testid="acp-tool-locations"
+        >
+          {block.locations?.map((location) => (
+            <li key={`${location.path}:${location.line ?? ""}`}>
+              {location.path}
+              {location.line != null ? `:${location.line}` : ""}
+            </li>
+          ))}
+        </ul>
+      )}
+      {input && <TextDetail label={input.label} testId="acp-tool-input" value={input.value} />}
+      {(hasContent || hasOutput) && (
+        <section data-testid="acp-tool-output" className="min-w-0 space-y-1">
+          <h4 className="font-medium text-[10px] text-muted-foreground uppercase tracking-wide">
+            {isError ? "Error" : "Output"}
+          </h4>
+          {hasContent ? (
+            <div className="min-w-0 space-y-2">
+              {block.content?.map((content, index) => (
+                <AcpToolContentView
+                  key={`${block.id}:${index}`}
+                  content={content}
+                  plainText={block.toolKind === "execute"}
+                  resolveResource={resolveResource}
+                  resourceLabels={resourceLabels}
+                />
+              ))}
+            </div>
+          ) : output !== undefined ? (
+            <pre className={`${surfaceClass}${isError ? " text-destructive" : ""}`}>
+              {output === "" ? '""' : output}
+            </pre>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              Structured result — expand Raw to inspect.
+            </p>
+          )}
+        </section>
+      )}
+      {(hasInput || hasOutput || hasContent || block.title) && (
+        <details
+          className="min-w-0 text-xs"
+          data-testid="acp-tool-raw"
+          open={rawOpen}
+          onToggle={(event) => setRawOpen(event.currentTarget.open)}
+        >
+          <summary className="cursor-pointer text-muted-foreground">Raw</summary>
+          {rawOpen && (
+            <div className="mt-2 space-y-2">
+              {block.title && <RawDetail label="Title" value={block.title} />}
+              {hasInput && (
+                <RawDetail label="Input" testId="acp-tool-raw-input" value={block.rawInput} />
+              )}
+              {hasOutput && (
+                <RawDetail label="Output" testId="acp-tool-raw-output" value={block.rawOutput} />
+              )}
+              {hasContent && (
+                <RawDetail label="Content" testId="acp-tool-raw-content" value={block.content} />
+              )}
+            </div>
+          )}
+        </details>
+      )}
+    </>
+  );
+}
+
+function inputDetail(value: unknown, shell: boolean): { label: string; value: string } | undefined {
+  const scalar = scalarText(value);
+  if (scalar !== undefined)
+    return { label: shell && typeof value === "string" ? "Command" : "Input", value: scalar };
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const fields = value as Record<string, unknown>;
+  for (const [key, label] of inputFields)
+    if (typeof fields[key] === "string") return { label, value: fields[key] };
+  return undefined;
+}
+
+function scalarText(value: unknown): string | undefined {
+  return value === null || typeof value === "number" || typeof value === "boolean"
+    ? String(value)
+    : typeof value === "string"
+      ? value
+      : undefined;
+}
+
+/** Prefer actual terminal/result text; preserve the full envelope in the secondary Raw view. */
+function outputText(value: unknown, depth = 0): string | undefined {
+  const scalar = scalarText(value);
+  if (scalar !== undefined) return scalar;
+  if (!value || typeof value !== "object" || Array.isArray(value) || depth > 1) return undefined;
+  const fields = value as Record<string, unknown>;
+  if (typeof fields.stdout === "string" || typeof fields.stderr === "string")
+    return [fields.stdout, fields.stderr]
+      .filter((part) => typeof part === "string" && part)
+      .join("\n");
+  if (typeof fields.message === "string" && typeof fields.code === "string")
+    return `${fields.code}: ${fields.message}`;
+  for (const key of ["output", "result", "content", "text", "message", "error"])
+    if (Object.hasOwn(fields, key)) {
+      const text = outputText(fields[key], depth + 1);
+      if (text !== undefined) return text;
+    }
+  return typeof fields.code === "string" ? fields.code : undefined;
+}
+
+function TextDetail({ label, testId, value }: { label: string; testId: string; value: string }) {
+  return (
+    <section data-testid={testId} className="min-w-0 space-y-1">
+      <h4 className="font-medium text-[10px] text-muted-foreground uppercase tracking-wide">
+        {label}
+      </h4>
+      <pre className={surfaceClass}>{value === "" ? '""' : value}</pre>
+    </section>
+  );
+}
+
+function RawDetail({ label, testId, value }: { label: string; testId?: string; value: unknown }) {
+  return (
+    <div data-testid={testId} className="min-w-0 space-y-1">
+      <h4 className="font-medium text-xs text-muted-foreground">{label}</h4>
+      <pre className="max-h-68 overflow-auto whitespace-pre-wrap break-words border-0 font-mono text-xs shadow-none">
+        {describeRaw(value)}
+      </pre>
+    </div>
+  );
+}
+
+function describeRaw(value: unknown): string {
+  if (typeof value === "string") return value === "" ? '""' : value;
   try {
-    return JSON.stringify(rawOutput, null, 2);
+    return JSON.stringify(value, null, 2) ?? String(value);
   } catch {
-    return String(rawOutput);
+    return String(value);
   }
 }

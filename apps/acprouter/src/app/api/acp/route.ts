@@ -78,7 +78,9 @@ export function UPGRADE(
   void runWithLocalContext(async () => {
     const dbPromise = getDb();
     const identityPromise = resolveConsumerAcpAuth(dbPromise, request);
-    const server = new AcpServer({ agent: createConsumerAcpAgentApp(dbPromise, identityPromise) });
+    const server = new AcpServer({
+      agent: createConsumerAcpAgentApp(dbPromise, identityPromise, request),
+    });
     server.prepareWebSocketUpgrade().accept(client);
 
     const stopKeepalive = startWebSocketKeepalive(client);

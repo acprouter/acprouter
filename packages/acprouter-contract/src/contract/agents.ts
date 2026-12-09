@@ -7,12 +7,14 @@ import {
   RemoveAgentOutputSchema,
 } from "../types/agent";
 import {
+  AgentSessionHistoryPageVOSchema,
   AgentSessionStreamEventVOSchema,
   AnswerAgentSessionPermissionInputSchema,
   AnswerAgentSessionPermissionOutputSchema,
   CancelAgentTurnInputSchema,
   EndAgentSessionInputSchema,
   GetAgentSessionHistoryInputSchema,
+  GetAgentSessionHistoryPageInputSchema,
   PromptAgentSessionInputSchema,
   StartAgentSessionInputSchema,
   StartAgentSessionOutputSchema,
@@ -122,6 +124,9 @@ export const agentsContract = oc.router({
      * watch for more (a reconnect-and-keep-watching UX is explicitly
      * downstream of this task, see `sessions-logic.ts`'s notes).
      */
+    historyPage: oc
+      .input(GetAgentSessionHistoryPageInputSchema)
+      .output(AgentSessionHistoryPageVOSchema),
     history: oc
       .input(GetAgentSessionHistoryInputSchema)
       .output(z.array(AgentSessionStreamEventVOSchema)),

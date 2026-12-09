@@ -18,6 +18,16 @@ interface BridgeSession {
   inner: acp.ClientConnection;
   response: acp.LoadSessionResponse;
   activePrompt: symbol | null;
+  activeConfig: symbol | null;
+  configRevision: number;
+  modeRevision: number;
+}
+
+interface SpawnedBridgeAgent extends SpawnedAgent {
+  initialState: {
+    config?: { sessionId: string; options: acp.SessionConfigOption[] };
+    mode?: { sessionId: string; currentModeId: string };
+  };
 }
 
 export interface BridgeAgentDeps {
@@ -145,20 +155,35 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
     if (session.child.exitCode === null && !session.child.killed) session.child.kill();
   }
 
-  async function spawnSession(registrySlug: string): Promise<SpawnedAgent> {
+  async function spawnSession(registrySlug: string): Promise<SpawnedBridgeAgent> {
+    const initialState: SpawnedBridgeAgent["initialState"] = {};
+    let ownedInner: acp.ClientConnection | null = null;
     const spawned = await spawnAndInitializeAgent({
       registrySlug,
       dir: deps.dir,
       log,
       resolveDistribution,
       onSessionUpdate: (innerCtx) => {
-        const session = sessions.get(innerCtx.params.sessionId);
+        const candidate = sessions.get(innerCtx.params.sessionId);
+        const session = candidate?.inner === ownedInner ? candidate : undefined;
         const update = innerCtx.params.update;
         if (session && update.sessionUpdate === "config_option_update") {
+          session.configRevision += 1;
           session.response.configOptions = update.configOptions;
         } else if (session?.response.modes && update.sessionUpdate === "current_mode_update") {
+          session.modeRevision += 1;
           session.response.modes = {
             ...session.response.modes,
+            currentModeId: update.currentModeId,
+          };
+        } else if (!session && update.sessionUpdate === "config_option_update") {
+          initialState.config = {
+            sessionId: innerCtx.params.sessionId,
+            options: update.configOptions,
+          };
+        } else if (!session && update.sessionUpdate === "current_mode_update") {
+          initialState.mode = {
+            sessionId: innerCtx.params.sessionId,
             currentModeId: update.currentModeId,
           };
         }
@@ -180,19 +205,40 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
           reportDroppedUpdate(error);
         }
       },
-      onRequestPermission: (innerCtx) =>
-        routerClient().request(acp.methods.client.session.requestPermission, innerCtx.params),
+      onRequestPermission: (innerCtx) => {
+        if (sessions.get(innerCtx.params.sessionId)?.inner !== ownedInner)
+          return Promise.resolve({ outcome: { outcome: "cancelled" as const } });
+        return routerClient().request(
+          acp.methods.client.session.requestPermission,
+          innerCtx.params,
+          { cancellationSignal: innerCtx.signal },
+        );
+      },
+      onElicitation: (innerCtx) => {
+        const request = innerCtx.params;
+        if (
+          !("sessionId" in request) ||
+          typeof request.sessionId !== "string" ||
+          sessions.get(request.sessionId)?.inner !== ownedInner
+        ) {
+          return Promise.resolve({ action: "decline" as const });
+        }
+        return routerClient().request("elicitation/create", request, {
+          cancellationSignal: innerCtx.signal,
+        });
+      },
     });
+    ownedInner = spawned.inner;
     if (disposed) {
       closeSession(spawned);
       throw acp.RequestError.internalError(null, "bridge is shutting down");
     }
-    return spawned;
+    return { ...spawned, initialState };
   }
 
   function rememberSession(
     sessionId: acp.SessionId,
-    spawned: SpawnedAgent,
+    spawned: SpawnedBridgeAgent,
     response: acp.LoadSessionResponse,
   ): BridgeSession {
     if (disposed || spawned.inner.signal.aborted || spawned.child.exitCode !== null) {
@@ -215,7 +261,19 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
         } satisfies BridgeSessionMeta & Record<string, unknown>,
       },
       activePrompt: null,
+      activeConfig: null,
+      configRevision: 0,
+      modeRevision: 0,
     };
+    if (spawned.initialState.config?.sessionId === sessionId) {
+      session.response.configOptions = spawned.initialState.config.options;
+    }
+    if (spawned.initialState.mode?.sessionId === sessionId && session.response.modes) {
+      session.response.modes = {
+        ...session.response.modes,
+        currentModeId: spawned.initialState.mode.currentModeId,
+      };
+    }
     sessions.set(sessionId, session);
     const forget = () => {
       // A late close from a replaced child must not remove its replacement.
@@ -258,6 +316,36 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       closeSession(spawned);
       throw error;
     }
+  }
+
+  function idleSession(params: {
+    sessionId: string;
+    _meta?: Record<string, unknown> | null;
+  }): BridgeSession {
+    const session = sessions.get(params.sessionId);
+    if (!session || session.inner.signal.aborted || session.child.exitCode !== null) {
+      throw acp.RequestError.invalidParams(
+        { sessionId: params.sessionId },
+        `no active bridge session for ${params.sessionId}`,
+      );
+    }
+    if (
+      (deps.registrySlug && deps.registrySlug !== session.registrySlug) ||
+      (params._meta?.registrySlug !== undefined &&
+        params._meta.registrySlug !== session.registrySlug)
+    ) {
+      throw acp.RequestError.invalidParams(
+        null,
+        "registrySlug does not match the existing session",
+      );
+    }
+    if (session.activePrompt || session.activeConfig) {
+      throw acp.RequestError.invalidParams(
+        { sessionId: params.sessionId, reason: "session_busy" },
+        "bridge session still has an active prompt or configuration request",
+      );
+    }
+    return session;
   }
 
   const app = acp
@@ -354,7 +442,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
             "registrySlug does not match the existing session",
           );
         }
-        if (session.activePrompt) {
+        if (session.activePrompt || session.activeConfig) {
           throw acp.RequestError.invalidParams(
             { sessionId, reason: "session_busy" },
             "bridge session still has an active prompt; wait for it to finish before loading",
@@ -382,6 +470,64 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
         if (loading.get(sessionId) === pending) loading.delete(sessionId);
       }
     })
+    .onRequest(acp.methods.agent.session.setConfigOption, async (ctx) => {
+      const session = idleSession(ctx.params);
+      const option = session.response.configOptions?.find(
+        (item) => item.id === ctx.params.configId,
+      );
+      const offered =
+        option?.type === "select"
+          ? option.options
+              .flatMap((item) => ("options" in item ? item.options : [item]))
+              .some((item) => item.value === ctx.params.value)
+          : option?.type === "boolean" && typeof ctx.params.value === "boolean";
+      if (!option || !offered) {
+        throw acp.RequestError.invalidParams(
+          null,
+          "config option or value is not offered by this session",
+        );
+      }
+      const token = Symbol("configuration request");
+      session.activeConfig = token;
+      const revision = session.configRevision;
+      try {
+        const response = await session.inner.agent.request(
+          acp.methods.agent.session.setConfigOption,
+          ctx.params,
+        );
+        if (revision === session.configRevision)
+          session.response.configOptions = response.configOptions;
+        await Promise.all(pendingUpdates.get(ctx.params.sessionId) ?? []);
+        return {
+          ...response,
+          configOptions: session.response.configOptions ?? response.configOptions,
+        };
+      } finally {
+        if (session.activeConfig === token) session.activeConfig = null;
+      }
+    })
+    .onRequest(acp.methods.agent.session.setMode, async (ctx) => {
+      const session = idleSession(ctx.params);
+      if (!session.response.modes?.availableModes.some((mode) => mode.id === ctx.params.modeId)) {
+        throw acp.RequestError.invalidParams(null, "mode is not offered by this session");
+      }
+      const token = Symbol("mode request");
+      session.activeConfig = token;
+      const revision = session.modeRevision;
+      try {
+        const response = await session.inner.agent.request(
+          acp.methods.agent.session.setMode,
+          ctx.params,
+        );
+        if (revision === session.modeRevision && session.response.modes) {
+          session.response.modes = { ...session.response.modes, currentModeId: ctx.params.modeId };
+        }
+        await Promise.all(pendingUpdates.get(ctx.params.sessionId) ?? []);
+        return response;
+      } finally {
+        if (session.activeConfig === token) session.activeConfig = null;
+      }
+    })
     .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
       const session = sessions.get(ctx.params.sessionId);
       if (!session) {
@@ -390,7 +536,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
           `no active bridge session for ${ctx.params.sessionId}`,
         );
       }
-      if (session.activePrompt) {
+      if (session.activePrompt || session.activeConfig) {
         throw acp.RequestError.invalidParams(
           { sessionId: ctx.params.sessionId, reason: "session_busy" },
           "bridge session still has an active prompt",

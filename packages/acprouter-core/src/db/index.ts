@@ -6,7 +6,7 @@ import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { drizzle as drizzlePg } from "drizzle-orm/postgres-js";
 import { isPgliteUrl, parsePgliteDataDir } from "openlib/db";
-import postgres from "postgres";
+import { createGuardedPostgresClient } from "openlib/db/replicas";
 import { getContextDb } from "../context";
 import * as schema from "./schema";
 
@@ -54,7 +54,7 @@ async function initPglite(dataDir: string, migrationsFolder: string): Promise<Da
 }
 
 function initPostgres(url: string): Database {
-  const client = postgres(url, { prepare: false });
+  const client = createGuardedPostgresClient(url, { prepare: false });
   return drizzlePg({ client, schema });
 }
 
