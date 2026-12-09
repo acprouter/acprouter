@@ -1,6 +1,7 @@
 @import "tailwindcss";
 @import "kui/styles.css";
 
+@source "../../../../packages/@acp-ui/web/src";
 @source "../../src";
 @source "../../../../packages/kui";
 @source "../../../../packages/openlib";

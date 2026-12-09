@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { createPageMetadataHelpers } from "./page-metadata";
+import { describe, expect, it, vi } from "vitest";
+import {
+  createPageMetadataHelpers,
+  ENGLISH_ONLY_LOCALES,
+  FALLBACK_SELF_ALTERNATES,
+} from "./page-metadata";
 
 const LOCALES = ["en", "zh-CN", "zh-TW", "ja"] as const;
 
@@ -172,6 +176,83 @@ describe("site identity survives Next's replace-don't-merge metadata rule", () =
     // Better an absent key than an invented site name.
     expect(metadata.openGraph.siteName).toBeUndefined();
     expect(metadata.twitter.site).toBeUndefined();
+  });
+});
+
+describe("withSiteIdentity restores what a hand-built page's own blocks replaced", () => {
+  const { withSiteIdentity } = helpers;
+
+  it("adds og:site_name and twitter:site/creator to a page that returns its own blocks", () => {
+    const metadata = withSiteIdentity({
+      title: "Docs",
+      openGraph: { title: "Docs", type: "article" },
+      twitter: { card: "summary_large_image", title: "Docs" },
+    });
+
+    expect(metadata.openGraph).toEqual({ siteName: "Example", title: "Docs", type: "article" });
+    expect(metadata.twitter).toEqual({
+      site: "@example",
+      creator: "@example",
+      card: "summary_large_image",
+      title: "Docs",
+    });
+    // Nothing else is the helper's to touch.
+    expect(metadata.title).toBe("Docs");
+  });
+
+  it("never overwrites what the page states itself", () => {
+    const metadata = withSiteIdentity({
+      openGraph: { siteName: "Partner" },
+      twitter: { site: "@partner", creator: "@author" },
+    });
+
+    expect(metadata.openGraph).toEqual({ siteName: "Partner" });
+    expect(metadata.twitter).toEqual({ site: "@partner", creator: "@author" });
+  });
+
+  it("leaves a block the page does not return alone, so Next inherits the layout's whole one", () => {
+    const onlyOpenGraph = withSiteIdentity({ openGraph: { title: "T" } });
+    expect(onlyOpenGraph).not.toHaveProperty("twitter");
+    expect(onlyOpenGraph.openGraph).toEqual({ siteName: "Example", title: "T" });
+
+    const onlyTwitter = withSiteIdentity({ twitter: { title: "T" } });
+    expect(onlyTwitter).not.toHaveProperty("openGraph");
+
+    expect(withSiteIdentity({ title: "T", openGraph: undefined })).toEqual({
+      title: "T",
+      openGraph: undefined,
+    });
+  });
+
+  it("does not invent an identity the app did not configure", () => {
+    const bare = createPageMetadataHelpers({
+      baseUrl: "https://bare.example",
+      defaultLocale: "en",
+      supportedLocales: ["en"],
+      defaultImageUrl: "https://bare.example/og.png",
+    });
+    const page = { openGraph: { title: "T" }, twitter: { title: "T" } };
+
+    expect(bare.withSiteIdentity(page)).toEqual(page);
+  });
+
+  it("agrees with the helpers' own output, so the two routes to a page cannot drift", () => {
+    const viaHelper = generatePageMetadata({
+      title: "T",
+      description: "D",
+      path: "/pricing",
+      lang: "en",
+    });
+    const handBuilt = withSiteIdentity({
+      openGraph: { title: "T" },
+      twitter: { card: "summary_large_image", title: "T" },
+    });
+
+    expect(handBuilt.openGraph).toMatchObject({ siteName: viaHelper.openGraph.siteName });
+    expect(handBuilt.twitter).toMatchObject({
+      site: viaHelper.twitter.site,
+      creator: viaHelper.twitter.creator,
+    });
   });
 });
 
@@ -387,6 +468,59 @@ describe("absoluteTitle", () => {
     expect(metadata.title).toEqual({ absolute: "GPT-6 Astra for Agent Workflows | Buda" });
   });
 
+  describe("with a brandName", () => {
+    const branded = createPageMetadataHelpers({
+      baseUrl: "https://example.com",
+      defaultLocale: "en",
+      supportedLocales: LOCALES,
+      defaultImageUrl: "https://example.com/opengraph-image",
+      brandName: "Buda",
+    });
+    const metadataTitle = (title: string) =>
+      branded.generatePageMetadata({ title, description: "D", path: "/x", lang: "en" }).title;
+
+    it("leaves a title that does not name the brand to the layout's template", () => {
+      expect(metadataTitle("Pricing")).toBe("Pricing");
+    });
+
+    it("emits a title that already names the brand as absolute, in any script", () => {
+      expect(metadataTitle("How Buda works")).toEqual({ absolute: "How Buda works" });
+      expect(metadataTitle("Buda 如何运作")).toEqual({ absolute: "Buda 如何运作" });
+      expect(metadataTitle("关于：我们为什么做Buda")).toEqual({
+        absolute: "关于：我们为什么做Buda",
+      });
+    });
+
+    it("does not read a longer word as the brand", () => {
+      expect(metadataTitle("Busabase in Budapest")).toBe("Busabase in Budapest");
+      expect(branded.brandedTitle("Budapest")).toBe("Budapest | Buda");
+    });
+
+    it("gives a hand-built page the same single brand", () => {
+      expect(branded.brandedTitle("Pricing")).toBe("Pricing | Buda");
+      expect(branded.brandedTitle("X | Buda")).toBe("X | Buda");
+    });
+  });
+
+  it("reads a brandName with regex characters literally", () => {
+    const dotted = createPageMetadataHelpers({
+      baseUrl: "https://tabcy.ai",
+      defaultLocale: "en",
+      supportedLocales: ["en"],
+      defaultImageUrl: "https://tabcy.ai/og.png",
+      brandName: "Tabcy.ai",
+    });
+    expect(dotted.brandedTitle("About Tabcy.ai")).toBe("About Tabcy.ai");
+    expect(dotted.brandedTitle("About Tabcyxai")).toBe("About Tabcyxai | Tabcy.ai");
+  });
+
+  it("changes nothing for an app without a brandName", () => {
+    expect(
+      generatePageMetadata({ title: "Buda", description: "D", path: "/x", lang: "en" }).title,
+    ).toBe("Buda");
+    expect(helpers.brandedTitle("Pricing")).toBe("Pricing");
+  });
+
   it("keeps og:title and twitter:title as the bare string, template or not", () => {
     // The template is a <title> concern; leaking `{ absolute }` into a share card
     // would serialize an object where a string belongs.
@@ -400,6 +534,148 @@ describe("absoluteTitle", () => {
 
     expect(metadata.openGraph.title).toBe("GPT-6 Astra for Agent Workflows | Buda");
     expect(metadata.twitter.title).toBe("GPT-6 Astra for Agent Workflows | Buda");
+  });
+});
+
+describe("optional locale-aware document title identity", () => {
+  const config = {
+    baseUrl: "https://example.com",
+    defaultLocale: "en",
+    supportedLocales: LOCALES,
+    defaultImageUrl: "https://example.com/og.png",
+    siteName: "Site",
+    openGraphLocales: { en: "en_US", "zh-CN": "zh_CN", "zh-TW": "zh_TW", ja: "ja_JP" },
+  } as const;
+  const localized = createPageMetadataHelpers({
+    ...config,
+    titleBrandNames: (locale) => ["Acme", locale === "zh-CN" ? "Acme 艾克米" : "Acme"],
+  });
+  const page = (title: string, lang = "en") =>
+    localized.generatePageMetadata({ title, description: "D", path: "/guide", lang }).title;
+
+  it.each([
+    ["Guide", "en", "Guide | Acme"],
+    ["Acme guide", "en", "Acme guide"],
+    ["ACME guide", "en", "ACME guide"],
+    ["Guide | Acme", "en", "Guide | Acme"],
+    ["说明", "zh-CN", "说明 | Acme 艾克米"],
+    ["Acme说明", "zh-CN", "Acme说明 | 艾克米"],
+    ["艾克米说明", "zh-CN", "艾克米说明 | Acme"],
+    ["Acme 艾克米说明", "zh-CN", "Acme 艾克米说明"],
+    ["Acme艾克米说明", "zh-CN", "Acme艾克米说明"],
+    ["Acme說明", "zh-TW", "Acme說明"],
+    ["說明", "zh-TW", "說明 | Acme"],
+  ])("completes only missing identity parts: %s (%s)", (title, lang, expected) =>
+    expect(page(title, lang)).toEqual({ absolute: expected }),
+  );
+
+  it("uses requested-locale identity while preserving every non-title metadata field", () => {
+    const legacy = createPageMetadataHelpers(config);
+    const base = {
+      title: "Acme reference",
+      description: "Original description",
+      path: "/guide",
+      lang: "zh-CN",
+      type: "article" as const,
+      imageUrl: "https://example.com/cover.png",
+      modifiedTime: "2026-11-25T01:00:00.000Z",
+      keywords: ["original"],
+    };
+    const content = { ...base, canonicalLang: "en", contentLang: "en", availableLocales: ["en"] };
+    const translated = { ...base, translatedLocales: ["en"] };
+    for (const [actual, before] of [
+      [localized.generatePageMetadata(base), legacy.generatePageMetadata(base)],
+      [localized.generateContentPageMetadata(content), legacy.generateContentPageMetadata(content)],
+      [
+        localized.generateTranslatedPageMetadata(translated),
+        legacy.generateTranslatedPageMetadata(translated),
+      ],
+    ]) {
+      expect(actual.title).toEqual({ absolute: "Acme reference | 艾克米" });
+      expect({ ...actual, title: undefined }).toEqual({ ...before, title: undefined });
+      expect(actual.openGraph.title).toBe(base.title);
+      expect(actual.twitter.title).toBe(base.title);
+      expect(actual.openGraph.images[0].alt).toBe(base.title);
+    }
+    expect(localized.generateContentPageMetadata(content).alternates.canonical).toBe(
+      "https://example.com/guide",
+    );
+    expect(localized.generateContentPageMetadata(content).openGraph.locale).toBe("en_US");
+  });
+
+  it("honors an explicit complete title without reading brand callbacks", () => {
+    const names = vi.fn(() => ["Acme", "Acme 艾克米"]),
+      complete = createPageMetadataHelpers({ ...config, titleBrandNames: names });
+    const base = {
+      title: "Editorial title",
+      description: "D",
+      path: "/x",
+      lang: "zh-CN",
+      absoluteTitle: true,
+    };
+    for (const metadata of [
+      complete.generatePageMetadata(base),
+      complete.generateContentPageMetadata({ ...base, availableLocales: ["en", "zh-CN"] }),
+      complete.generateTranslatedPageMetadata({ ...base, translatedLocales: ["en"] }),
+    ])
+      expect(metadata.title).toEqual({ absolute: base.title });
+    expect(names).not.toHaveBeenCalled();
+  });
+
+  it("preserves legacy template and brandedTitle behavior for omitted or empty lists", () => {
+    const withLegacyBrand = { ...config, brandName: "Buda" },
+      before = createPageMetadataHelpers(withLegacyBrand);
+    for (const titleBrandNames of [() => [], () => [" ", ""]]) {
+      const empty = createPageMetadataHelpers({ ...withLegacyBrand, titleBrandNames });
+      for (const title of ["Pricing", "Buda guide", "buda guide", "Budapest"]) {
+        const input = { title, description: "D", path: "/x", lang: "en" };
+        expect(empty.generatePageMetadata(input)).toEqual(before.generatePageMetadata(input));
+        expect(empty.brandedTitle(title)).toBe(before.brandedTitle(title));
+      }
+    }
+    expect(
+      createPageMetadataHelpers({
+        ...withLegacyBrand,
+        titleBrandNames: () => ["Buda", "Buda 布达"],
+      }).brandedTitle("Pricing"),
+    ).toBe("Pricing | Buda");
+  });
+
+  it("trims and deduplicates primary, full labels and repeated aliases", () => {
+    const repeated = createPageMetadataHelpers({
+      ...config,
+      titleBrandNames: () => [" Acme ", "ACME", " Acme 艾克米 ", " 艾克米 ", ""],
+    });
+    expect(
+      repeated.generatePageMetadata({ title: "Guide", description: "D", path: "/x", lang: "en" })
+        .title,
+    ).toEqual({ absolute: "Guide | Acme 艾克米" });
+  });
+
+  it("matches Latin boundaries and literal punctuation without deleting topic text", () => {
+    const bounded = createPageMetadataHelpers({ ...config, titleBrandNames: () => ["Buda"] });
+    for (const title of ["Budapest", "myBuda", "Buda2"])
+      expect(
+        bounded.generatePageMetadata({ title, description: "D", path: "/x", lang: "en" }).title,
+      ).toEqual({ absolute: `${title} | Buda` });
+    const punctuated = createPageMetadataHelpers({
+      ...config,
+      titleBrandNames: () => ["Atlas+.ai", "Atlas+.ai 星图"],
+    });
+    const title = (value: string) =>
+      punctuated.generatePageMetadata({ title: value, description: "D", path: "/x", lang: "en" })
+        .title;
+    expect(title("ATLAS+.AI中文")).toEqual({ absolute: "ATLAS+.AI中文 | 星图" });
+    expect(title("Atlasxxai中文")).toEqual({ absolute: "Atlasxxai中文 | Atlas+.ai 星图" });
+    expect(title("Atlas+.ai星图中文")).toEqual({ absolute: "Atlas+.ai星图中文" });
+    const unrelated = createPageMetadataHelpers({
+      ...config,
+      titleBrandNames: () => ["Buda", "Budapest"],
+    });
+    expect(
+      unrelated.generatePageMetadata({ title: "Buda", description: "D", path: "/x", lang: "en" })
+        .title,
+    ).toEqual({ absolute: "Buda | Budapest" });
   });
 });
 
@@ -567,5 +843,114 @@ describe("static vs content entry points", () => {
     // @ts-expect-error — getPageAlternates takes (locale, path) only
     const { alternates } = getPageAlternates("en", "/blog/x", ["en"]);
     expect(Object.keys(alternates.languages)).toHaveLength(LOCALES.length + 1);
+  });
+});
+
+describe("root layout fallback alternates", () => {
+  it("never names a URL: a relative self-reference, with no hreflang of its own", () => {
+    // A layout cannot know its page. An absolute URL here is the home page's, inherited by
+    // every page that sets no `alternates` of its own.
+    expect(FALLBACK_SELF_ALTERNATES).toEqual({ canonical: "./" });
+    expect(FALLBACK_SELF_ALTERNATES.canonical).not.toMatch(/^https?:\/\//);
+    expect(FALLBACK_SELF_ALTERNATES).not.toHaveProperty("languages");
+  });
+});
+
+describe("a static route translated into only some locales", () => {
+  const { generateTranslatedPageMetadata } = helpers;
+  const base = { title: "Plans", description: "About plans", path: "/plans" };
+
+  it("a translated locale canonicalizes to itself and lists exactly the translated set", () => {
+    const meta = generateTranslatedPageMetadata({
+      ...base,
+      lang: "zh-CN",
+      translatedLocales: ["en", "zh-CN"],
+    });
+    expect(meta.alternates.canonical).toBe("https://example.com/zh-CN/plans");
+    expect(meta.alternates.languages).toEqual({
+      en: "https://example.com/plans",
+      "zh-CN": "https://example.com/zh-CN/plans",
+      "x-default": "https://example.com/plans",
+    });
+    expect(meta.openGraph.locale).toBe("zh_CN");
+  });
+
+  it("an untranslated locale is a fallback: canonical is the default-locale page, hreflang omits it", () => {
+    const meta = generateTranslatedPageMetadata({
+      ...base,
+      lang: "ja",
+      translatedLocales: ["en", "zh-CN"],
+    });
+    // /ja/plans serves the English body — it is a copy of /plans, not a Japanese page.
+    expect(meta.alternates.canonical).toBe("https://example.com/plans");
+    expect(Object.keys(meta.alternates.languages)).toEqual(["en", "zh-CN", "x-default"]);
+    expect(meta.openGraph.locale).toBe("en_US");
+  });
+
+  it("an English-only page canonicalizes every locale to the English URL", () => {
+    for (const lang of ["en", "zh-CN", "ja"]) {
+      const meta = generateTranslatedPageMetadata({ ...base, lang, translatedLocales: ["en"] });
+      expect(meta.alternates.canonical).toBe("https://example.com/plans");
+      expect(meta.alternates.languages).toEqual({
+        en: "https://example.com/plans",
+        "x-default": "https://example.com/plans",
+      });
+    }
+  });
+
+  it("keeps the site identity that Next would otherwise drop", () => {
+    const meta = generateTranslatedPageMetadata({
+      ...base,
+      lang: "ja",
+      translatedLocales: ["en"],
+    });
+    expect(meta.openGraph.siteName).toBe("Example");
+    expect(meta.twitter.site).toBe("@example");
+  });
+
+  it("refuses a set without the default locale: there is no body to fall back to", () => {
+    expect(() =>
+      generateTranslatedPageMetadata({ ...base, lang: "ja", translatedLocales: ["zh-CN"] }),
+    ).toThrow(/default locale/);
+  });
+});
+
+describe("getTranslatedPageAlternates", () => {
+  const { getTranslatedPageAlternates, generateTranslatedPageMetadata } = helpers;
+
+  it("gives a translated locale its own canonical and a fallback locale the English one", () => {
+    const set = ["en", "zh-CN"];
+    expect(getTranslatedPageAlternates("zh-CN", "/plans", set).url).toBe(
+      "https://example.com/zh-CN/plans",
+    );
+    const fallback = getTranslatedPageAlternates("ja", "/plans", set);
+    expect(fallback.url).toBe("https://example.com/plans");
+    expect(fallback.alternates).toEqual({
+      canonical: "https://example.com/plans",
+      languages: {
+        en: "https://example.com/plans",
+        "zh-CN": "https://example.com/zh-CN/plans",
+        "x-default": "https://example.com/plans",
+      },
+    });
+  });
+
+  it("matches what generateTranslatedPageMetadata emits, for the root path too", () => {
+    for (const lang of ["en", "zh-CN", "ja"]) {
+      const { url, alternates } = getTranslatedPageAlternates(lang, "", ENGLISH_ONLY_LOCALES);
+      const meta = generateTranslatedPageMetadata({
+        title: "t",
+        description: "d",
+        path: "",
+        lang,
+        translatedLocales: ENGLISH_ONLY_LOCALES,
+      });
+      expect(url).toBe("https://example.com");
+      expect(alternates).toEqual(meta.alternates);
+    }
+  });
+
+  it("refuses a set without the default locale", () => {
+    expect(() => getTranslatedPageAlternates("ja", "/plans", ["zh-CN"])).toThrow(/default locale/);
   });
 });

@@ -5,7 +5,7 @@
 # comment on HOSTNAME before touching it.                         #
 #################################################################
 
-FROM node:24.18.0-bookworm AS base
+FROM node:24.22.1-bookworm AS base
 ENV PNPM_HOME=/root/.local/share/pnpm \
     PATH=/root/.local/share/pnpm:$PATH \
     NEXT_TELEMETRY_DISABLED=1
@@ -20,17 +20,18 @@ COPY pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc* ./
 # patches. Copy them before fetch/install so next-ws waits for lazy route loading.
 COPY patches patches
 
-# `pnpm fetch` downloads the WHOLE monorepo lockfile (thousands of packages
-# across all 50+ apps), not just this app's subset — retry on transient
-# registry socket timeouts rather than fail the whole build on one flaky
-# download; pnpm's content-addressable store means a retry only re-fetches
-# what didn't land the first time.
-RUN pnpm config set fetch-retries 5 && \
-    pnpm config set fetch-retry-maxtimeout 120000 && \
-    pnpm config set network-concurrency 8 && \
-    for attempt in 1 2 3 4 5; do \
-      pnpm fetch && break; \
-      echo "pnpm fetch attempt ${attempt} failed, retrying..."; \
+# Retry transient registry downloads with limited concurrency and retained cache.
+# The hoisted linker can leave a partial tree after a transient EEXIST error.
+# Retry from a clean tree while retaining pnpm's content-addressed store.
+RUN set -eu; \
+    pnpm config set fetch-retries 5; \
+    pnpm config set fetch-retry-maxtimeout 120000; \
+    pnpm config set network-concurrency 8; \
+    for attempt in 1 2 3; do \
+      if pnpm fetch; then break; else fetch_status=$?; fi; \
+      if [ "$attempt" -eq 3 ]; then exit "$fetch_status"; fi; \
+      echo "pnpm fetch failed (attempt ${attempt}/3), cleaning the partial dependency tree before retry..."; \
+      rm -rf node_modules; \
       sleep 5; \
     done
 
@@ -77,10 +78,11 @@ RUN set -e; \
     DRIZZLE_VERSION=$(node -pe "const p=require('$CORE_JSON'); (p.devDependencies?.['drizzle-kit'] || p.dependencies?.['drizzle-kit'] || '').replace(/^[^0-9]*/, '')"); \
     DRIZZLE_ORM_VERSION=$(node -pe "const p=require('$CORE_JSON'); (p.devDependencies?.['drizzle-orm'] || p.dependencies?.['drizzle-orm'] || '').replace(/^[^0-9]*/, '')"); \
     POSTGRES_VERSION=$(node -pe "const p=require('$CORE_JSON'); (p.devDependencies?.postgres || p.dependencies?.postgres || '').replace(/^[^0-9]*/, '')"); \
-    pnpm add drizzle-kit@${DRIZZLE_VERSION} drizzle-orm@${DRIZZLE_ORM_VERSION} postgres@${POSTGRES_VERSION} --save-prod --allow-build=esbuild
+    pnpm add drizzle-kit@${DRIZZLE_VERSION} drizzle-orm@${DRIZZLE_ORM_VERSION} postgres@${POSTGRES_VERSION} --save-prod --allow-build=esbuild; \
+    test -d node_modules/drizzle-kit
 
 # ---- runtime ----
-FROM node:24.18.0-bookworm-slim AS runner
+FROM node:24.22.1-bookworm-slim AS runner
 ENV NODE_ENV=production \
     PORT=15420 \
     NEXT_TELEMETRY_DISABLED=1 \
@@ -151,7 +153,7 @@ RUN useradd -r -u 1001 acprouter && chown -R acprouter:acprouter /app
 USER acprouter
 
 EXPOSE 15420
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 CMD curl -f http://localhost:15420/ || exit 1
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 CMD curl -f http://localhost:15420/api/health || exit 1
 
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
 CMD ["node", "apps/acprouter/server.js"]

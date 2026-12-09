@@ -8,6 +8,7 @@ import { resolveOwnerId } from "../../../context";
 import type { Database } from "../../../db";
 import { acprouterAgentCredentials, acprouterAgents } from "../../../db/schema";
 import type { AgentCredentialKind, AgentCredentialPO } from "../schema/agent-credentials";
+import { remoteAcpDiagnosticHeaders } from "./acp-diagnostic-context";
 import { streamFromWebSocket } from "./acp-ws-stream";
 import { encryptAgentApiKey } from "./agent-credential-crypto";
 import { toAgentVO } from "./agents-logic";
@@ -37,7 +38,9 @@ const ACP_INITIALIZE_TIMEOUT_MS = 10_000;
  */
 export function dialRemoteAcpSocket(endpoint: string, apiKey: string): Promise<WebSocket> {
   return new Promise<WebSocket>((resolve, reject) => {
-    const socket = new WebSocket(endpoint, { headers: { Authorization: `Bearer ${apiKey}` } });
+    const socket = new WebSocket(endpoint, {
+      headers: { ...remoteAcpDiagnosticHeaders(), Authorization: `Bearer ${apiKey}` },
+    });
     socket.once("open", () => resolve(socket));
     socket.once("error", (error: unknown) => {
       reject(

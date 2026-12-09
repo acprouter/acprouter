@@ -154,3 +154,21 @@ export const GetAgentSessionHistoryInputSchema = z.object({
   sessionId: z.string(),
 });
 export type GetAgentSessionHistoryInput = z.infer<typeof GetAgentSessionHistoryInputSchema>;
+
+export const GetAgentSessionHistoryPageInputSchema = z.object({
+  sessionId: z.string(),
+  cursor: z.string().max(4096).optional(),
+  limit: z.number().int().min(1).max(256).optional(),
+});
+export const AgentSessionHistoryPageVOSchema = z.object({
+  version: z.literal(1),
+  generation: z.string(),
+  retainedFromSeq: z.number().int(),
+  throughSeq: z.number().int(),
+  coverage: z.enum(["unknown", "gap"]),
+  sourceCoverage: z.literal("unknown"),
+  storage: z.literal("retention-cache"),
+  events: z.array(AgentSessionStreamEventVOSchema),
+  sequences: z.array(z.number().int()),
+  nextCursor: z.string().nullable(),
+});

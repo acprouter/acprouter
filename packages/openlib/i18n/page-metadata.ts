@@ -10,7 +10,9 @@
  *   1. A page that returns Metadata with no `alternates` key at all still
  *      INHERITS the parent layout's `alternates.canonical` verbatim — typically
  *      the site root — so every child page (docs article, blog post, ...)
- *      would otherwise claim the homepage as its own canonical URL.
+ *      would otherwise claim the homepage as its own canonical URL. The layout
+ *      half of the fix is `FALLBACK_SELF_ALTERNATES`: a root layout must use it
+ *      instead of naming a URL.
  *   2. A page that returns `alternates: { canonical }` without `languages`
  *      silently WIPES OUT the hreflang tags the parent layout set up (Next
  *      does not merge `languages` in from the parent).
@@ -66,6 +68,32 @@
  */
 
 import { createCanonicalUrlHelpers } from "./canonical-url";
+
+/**
+ * The `alternates` a ROOT LAYOUT sets as the fallback for every page beneath it.
+ *
+ * A layout cannot know which page renders under it, so it must never name a URL. Bug (1)
+ * above was exactly that: layouts set `canonical: getLocalizedUrl(baseUrl, locale)` — the
+ * HOME page's URL — plus an hreflang set for the home page, and every page that did not set
+ * its own `alternates` (/about, /pricing, /brand, ...) inherited both. Those pages told
+ * search engines they were duplicates of the homepage, and their share cards got the
+ * homepage title too. The helpers above only protect pages that call them.
+ *
+ * `"./"` is resolved by Next against the URL being requested (using `metadataBase`), so a
+ * page that sets nothing canonicalizes to itself, under the locale prefix it was requested
+ * with. hreflang is deliberately absent: only the page knows which translations exist, so
+ * it comes from `getPageAlternates` / `generatePageMetadata` / `generateContentPageMetadata`.
+ * The home page is a page like any other and sets its own.
+ *
+ * Needs `metadataBase` in the same metadata (every app's root layout spreads it in).
+ */
+export const FALLBACK_SELF_ALTERNATES: { canonical: string } = { canonical: "./" };
+
+/**
+ * `translatedLocales` of a page whose body exists only in English: a hard-coded page, a legal text,
+ * a hub that was never translated. A page with copy in several locales names its own set instead.
+ */
+export const ENGLISH_ONLY_LOCALES = ["en"] as const;
 
 /**
  * Minimal shape of the subset of Next.js's `Metadata` type this module
@@ -151,6 +179,16 @@ export interface PageAlternatesHelpers {
     path: string,
     availableLocales: readonly string[],
   ): PageUrlAndAlternates;
+  /**
+   * STATIC route translated into only SOME locales: the same locale-fallback facts as
+   * `generateTranslatedPageMetadata`, for a page that assembles its own Metadata. Any other locale
+   * gets the default-locale URL as its canonical, and hreflang is exactly `translatedLocales`.
+   */
+  getTranslatedPageAlternates(
+    locale: string,
+    path: string,
+    translatedLocales: readonly string[],
+  ): PageUrlAndAlternates;
 }
 
 /**
@@ -199,6 +237,22 @@ function toOpenGraphLocale(
 }
 
 /**
+ * The locale whose body a request for `locale` is served on a partly translated static route.
+ * Every other locale gets the default-locale body, so without it there is no page to canonicalize
+ * to: a caller bug, which fails on the first render rather than shipping a wrong <head>.
+ */
+function resolveTranslatedLocale(
+  locale: string,
+  translatedLocales: readonly string[],
+  defaultLocale: string,
+): string {
+  if (!translatedLocales.includes(defaultLocale)) {
+    throw new Error(`translatedLocales must include the default locale "${defaultLocale}"`);
+  }
+  return translatedLocales.includes(locale) ? locale : defaultLocale;
+}
+
+/**
  * Create locale-aware canonical URL helpers bound to an app's base URL and locale config.
  */
 export function createPageAlternatesHelpers<T extends string>(
@@ -231,7 +285,18 @@ export function createPageAlternatesHelpers<T extends string>(
   const getPageAlternates = (locale: string, path = ""): PageUrlAndAlternates =>
     getContentPageAlternates(locale, path, supportedLocales);
 
-  return { getPageAlternates, getContentPageAlternates };
+  const getTranslatedPageAlternates = (
+    locale: string,
+    path: string,
+    translatedLocales: readonly string[],
+  ): PageUrlAndAlternates =>
+    getContentPageAlternates(
+      resolveTranslatedLocale(locale, translatedLocales, defaultLocale),
+      path,
+      translatedLocales,
+    );
+
+  return { getPageAlternates, getContentPageAlternates, getTranslatedPageAlternates };
 }
 
 export interface PageMetadataConfig<T extends string> extends PageAlternatesConfig<T> {
@@ -253,6 +318,24 @@ export interface PageMetadataConfig<T extends string> extends PageAlternatesConf
    * route). Without it, `imageText` is ignored and `defaultImageUrl` is used.
    */
   buildImageTextUrl?: (text: string) => string;
+  /**
+   * The brand the app's `title.template` appends (e.g. "Buda" for `%s | Buda`). Next's template
+   * cannot look at the title it decorates, so a title that already names the brand — "How Buda
+   * works", an editor's "X | Buda" — would carry it twice. With this set, such a title is emitted
+   * `{ absolute }`; every other title still flows through the template. See `brandedTitle`.
+   */
+  brandName?: string;
+  /**
+   * Optional identity parts the document title must carry for the REQUESTED locale.
+   * The first nonempty entry is the primary name. Later entries may be additional
+   * names or a localized full label beginning with that primary; its repeated
+   * primary prefix is removed before computing which identity parts are missing.
+   * The helper emits a complete `{ absolute }` title and appends only names it does
+   * not already contain, so a locale-aware root template cannot duplicate a brand.
+   * This affects no share-card fields and does not override `absoluteTitle: true`.
+   * Omitted or empty lists retain the existing `brandName` / layout-template behavior.
+   */
+  titleBrandNames?: (locale: string) => readonly string[];
 }
 
 export interface GeneratePageMetadataOptions {
@@ -304,8 +387,8 @@ export interface GeneratePageMetadataOptions {
    * Treat `title` as the COMPLETE document title and bypass the root layout's
    * `title.template`.
    *
-   * A template like `Buda AI - %s` exists for pages that supply a fragment
-   * ("Pricing" -> "Buda AI - Pricing"). A CMS `seo-title` is not a fragment: an
+   * A template like `%s | Buda` exists for pages that supply a fragment
+   * ("Pricing" -> "Pricing | Buda"). A CMS `seo-title` is not a fragment: an
    * editor authored the whole title, brand included. Running it through the
    * template anyway is what produced the live
    * `Buda AI - GPT-6 Astra for Agent Workflows | Buda` — the brand twice, and a
@@ -349,6 +432,27 @@ export interface GenerateContentPageMetadataOptions
   coverImageUrl?: string;
 }
 
+/**
+ * Options for a STATIC route whose body is translated into only SOME locales.
+ */
+export interface GenerateTranslatedPageMetadataOptions
+  extends Omit<GeneratePageMetadataOptions, "canonicalLang" | "contentLang" | "availableLocales"> {
+  /**
+   * The locales whose BODY really is translated — the page's own copy, not a UI shell around an
+   * English body. Must include the default locale: it is the body every other locale is served.
+   */
+  translatedLocales: readonly string[];
+}
+
+/**
+ * The part of a Next `Metadata` that `withSiteIdentity` reads and fills. Structural, for the reason
+ * `PageMetadata` is: openlib does not import Next's types.
+ */
+export interface SiteIdentityCarrier {
+  openGraph?: object | null;
+  twitter?: object | null;
+}
+
 export interface PageMetadataHelpers extends PageAlternatesHelpers {
   /**
    * STATIC route: OpenGraph/Twitter/alternates metadata for a page translated into
@@ -359,10 +463,38 @@ export interface PageMetadataHelpers extends PageAlternatesHelpers {
    */
   generatePageMetadata(options: GeneratePageMetadataOptions): PageMetadata;
   /**
+   * The complete title for a page that builds its own metadata instead of calling the helpers:
+   * `title` as-is when it already names `brandName`, otherwise `title | brandName`. Use it as
+   * `title: { absolute: brandedTitle(x) }` and for the share-card titles, so the brand appears
+   * once. Returns `title` unchanged when the app sets no `brandName`.
+   */
+  brandedTitle(title: string): string;
+  /**
    * CONTENT route: identical output shape, but `availableLocales` is required so
    * the hreflang set can only come from the content source, never from a default.
    */
   generateContentPageMetadata(options: GenerateContentPageMetadataOptions): PageMetadata;
+  /**
+   * STATIC route translated into only SOME locales (a landing page with copy for five languages,
+   * an English-only legal page): every other locale is served the default-locale body.
+   *
+   * That is a locale fallback, so the page canonicalizes to the default-locale URL, hreflang lists
+   * exactly `translatedLocales`, and `og:locale` follows the body — the same facts
+   * `canonicalLang` / `contentLang` / `availableLocales` carry, derived here from the one thing the
+   * caller actually knows.
+   */
+  generateTranslatedPageMetadata(options: GenerateTranslatedPageMetadataOptions): PageMetadata;
+  /**
+   * A page that assembles its own Metadata (a docs route with a per-page share image, a
+   * `type: "article"` with authors, a sign-in layout) returns its own `openGraph` and `twitter`
+   * objects, and Next replaces the root layout's wholesale: `og:site_name`, `twitter:site` and
+   * `twitter:creator` vanish. Pass the result through this and the site identity is filled in
+   * wherever the page left it out. A value the page sets itself always wins, and a block the page
+   * does not return is left alone, because Next then inherits the layout's complete one.
+   *
+   * It restores identity only. The title, image, `og:locale` and alternates stay the page's own.
+   */
+  withSiteIdentity<M extends SiteIdentityCarrier>(metadata: M): M;
   /**
    * Locale → OpenGraph locale (`zh-CN` → `zh_CN`), for pages that assemble their
    * own `openGraph` block instead of calling `generatePageMetadata`.
@@ -390,12 +522,56 @@ export function createPageMetadataHelpers<T extends string>(
     twitterCreator,
     openGraphLocales,
     buildImageTextUrl,
+    brandName,
+    titleBrandNames,
     ...alternatesConfig
   } = config;
-  const { getPageAlternates, getContentPageAlternates } =
+  const { getPageAlternates, getContentPageAlternates, getTranslatedPageAlternates } =
     createPageAlternatesHelpers(alternatesConfig);
 
   const getOpenGraphLocale = (locale: string) => toOpenGraphLocale(locale, openGraphLocales);
+
+  // Bounded by Latin letters and digits only: "Budapest" is not the brand "Buda", but CJK text runs
+  // straight into it ("为什么做Buda") and that is.
+  const brandPattern = brandName
+    ? new RegExp(
+        `(^|[^A-Za-z0-9])${brandName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[^A-Za-z0-9])`,
+      )
+    : null;
+  const namesBrand = (title: string) => brandPattern?.test(title) ?? false;
+  const brandedTitle = (title: string) =>
+    !brandName || namesBrand(title) ? title : `${title} | ${brandName}`;
+
+  const documentTitle = (
+    title: string,
+    locale: string,
+    absolute: boolean,
+  ): PageMetadata["title"] => {
+    if (absolute) return { absolute: title };
+    if (!titleBrandNames) return namesBrand(title) ? { absolute: title } : title;
+
+    const configured = titleBrandNames(locale)
+      .map((name) => name.trim())
+      .filter(Boolean);
+    if (!configured.length) return namesBrand(title) ? { absolute: title } : title;
+    const literalPrimary = configured[0].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const primaryEnd = /[A-Za-z0-9]$/.test(configured[0]) ? "(?=$|[^A-Za-z0-9])" : "";
+    const primaryPrefix = new RegExp(`^${literalPrimary}${primaryEnd}`, "i");
+    const seen = new Set<string>();
+    const missing = configured
+      .map((name, index) => (index ? name.replace(primaryPrefix, "").trim() : name))
+      .filter((name) => {
+        if (!name || seen.has(name.toLowerCase())) return false;
+        seen.add(name.toLowerCase());
+        // A Latin word must end at a boundary (Buda ≠ Budapest). CJK names can run
+        // straight into surrounding copy, including another brand: Busabase布沙知识仓.
+        const start = /^[A-Za-z0-9]/.test(name) ? "(^|[^A-Za-z0-9])" : "";
+        const end = /[A-Za-z0-9]$/.test(name) ? "($|[^A-Za-z0-9])" : "";
+        const literal = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return !new RegExp(`${start}${literal}${end}`, "i").test(title);
+      });
+    return { absolute: missing.length ? `${title} | ${missing.join(" ")}` : title };
+  };
 
   const getOpenGraphAlternateLocales = (
     locale: string,
@@ -438,7 +614,7 @@ export function createPageMetadataHelpers<T extends string>(
     return {
       // og:title / twitter:title always stay the bare string — the template is a
       // document-title concern and must not leak into share cards.
-      title: absoluteTitle ? { absolute: title } : title,
+      title: documentTitle(title, lang, absoluteTitle),
       description,
       ...(keywords?.length ? { keywords: [...keywords] } : {}),
       alternates,
@@ -478,11 +654,50 @@ export function createPageMetadataHelpers<T extends string>(
       availableLocales: alternatesConfig.supportedLocales,
     });
 
+  const generateTranslatedPageMetadata = ({
+    translatedLocales,
+    ...options
+  }: GenerateTranslatedPageMetadataOptions): PageMetadata => {
+    const contentLang = resolveTranslatedLocale(
+      options.lang,
+      translatedLocales,
+      alternatesConfig.defaultLocale,
+    );
+    return generateContentPageMetadata({
+      ...options,
+      canonicalLang: contentLang,
+      contentLang,
+      availableLocales: translatedLocales,
+    });
+  };
+
+  const withSiteIdentity = <M extends SiteIdentityCarrier>(metadata: M): M => {
+    const { openGraph, twitter } = metadata;
+    return {
+      ...metadata,
+      // The page's own keys come last, so what it states is never overwritten.
+      ...(openGraph && siteName ? { openGraph: { siteName, ...openGraph } } : {}),
+      ...(twitter && (twitterSite || twitterCreator)
+        ? {
+            twitter: {
+              ...(twitterSite ? { site: twitterSite } : {}),
+              ...(twitterCreator ? { creator: twitterCreator } : {}),
+              ...twitter,
+            },
+          }
+        : {}),
+    };
+  };
+
   return {
     getPageAlternates,
     getContentPageAlternates,
+    getTranslatedPageAlternates,
     generatePageMetadata,
     generateContentPageMetadata,
+    generateTranslatedPageMetadata,
+    brandedTitle,
+    withSiteIdentity,
     getOpenGraphLocale,
     getOpenGraphAlternateLocales,
   };

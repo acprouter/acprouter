@@ -1,4 +1,4 @@
-import { index, pgTable, text, timestamp } from "drizzle-orm/pg-core";
+import { index, integer, pgTable, text, timestamp } from "drizzle-orm/pg-core";
 import { acprouterAgents } from "./agents";
 
 /** One row per ACP `session/new` — what makes cross-device resume (Story E) possible. */
@@ -14,6 +14,8 @@ export const acprouterAgentSessions = pgTable(
     // Who opened this session — a user, an oauth client, or an api key
     // (spec §7's `agent_grants` shape, once sharing lands).
     consumerId: text("consumer_id"),
+    eventHeadSeq: integer("event_head_seq").notNull().default(0),
+    retainedFromSeq: integer("retained_from_seq").notNull().default(1),
     status: text("status").$type<AgentSessionStatus>().notNull().default("active"),
     createdAt: timestamp("created_at", { mode: "date" }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { mode: "date" }).defaultNow().notNull(),

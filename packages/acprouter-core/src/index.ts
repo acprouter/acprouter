@@ -112,6 +112,7 @@ export {
   MAX_EVENTS_PER_SESSION,
   RETENTION_WINDOW_MS,
   type RetentionSweepResult,
+  readOwnedSessionHistoryPage,
   sweepAgentSessionEvents,
 } from "./domains/agents/logic/session-events-logic";
 export {

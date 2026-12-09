@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as acp from "@agentclientprotocol/sdk";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type BridgeAgentHandle, createBridgeAgentApp } from "./bridge-agent";
 
 const FIXTURE_PATH = fileURLToPath(new URL("./__fixtures__/fake-stdio-agent.mjs", import.meta.url));
@@ -76,15 +76,321 @@ const initialize: acp.InitializeRequest = {
  */
 describe("createBridgeAgentApp", () => {
   let dir: string;
+  let isolatedHome: string;
+
+  beforeEach(() => {
+    isolatedHome = mkdtempSync(join(tmpdir(), "acprouter-bridge-home-test-"));
+    vi.stubEnv("HOME", isolatedHome);
+    vi.stubEnv("XDG_CONFIG_HOME", isolatedHome);
+    vi.stubEnv("XDG_CACHE_HOME", isolatedHome);
+  });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     if (dir) rmSync(dir, { recursive: true, force: true });
+    rmSync(isolatedHome, { recursive: true, force: true });
   });
 
   function fakeResolveDistribution(slug: string) {
     if (slug !== FAKE_SLUG) return null;
     return { command: process.execPath, args: [FIXTURE_PATH] };
   }
+
+  function policyBridge(flags: string[] = []) {
+    dir = mkdtempSync(join(tmpdir(), "acprouter-bridge-policy-test-"));
+    return createBridgeAgentApp({
+      dir,
+      registrySlug: FAKE_SLUG,
+      resolveDistribution: (slug) =>
+        slug === FAKE_SLUG
+          ? { command: process.execPath, args: [FIXTURE_PATH, "--policies", ...flags] }
+          : null,
+    });
+  }
+
+  it("forwards offered configuration and legacy mode requests to the child and restores confirmed choices after reconnect and process reload", async () => {
+    let bridge = policyBridge();
+    let connection = connectRouter(bridge);
+    try {
+      await connection.router.agent.request(acp.methods.agent.initialize, initialize);
+      const created = await connection.router.agent.request(acp.methods.agent.session.new, {
+        cwd: "/ignored",
+        mcpServers: [],
+      });
+      const params = {
+        sessionId: created.sessionId,
+        configId: "permission_mode",
+        value: "full",
+        _meta: { request: "choice" },
+      };
+      const changed = await connection.router.agent.request(
+        acp.methods.agent.session.setConfigOption,
+        params,
+      );
+      expect(changed.configOptions[0]).toMatchObject({
+        id: "permission_mode",
+        currentValue: "full",
+      });
+      expect(changed._meta?.receivedParams).toEqual(params);
+      await connection.router.agent.request(acp.methods.agent.session.setMode, {
+        sessionId: created.sessionId,
+        modeId: "full",
+      });
+      connection.outer.close();
+      connection.router.close();
+      connection = connectRouter(bridge);
+      await connection.router.agent.request(acp.methods.agent.initialize, initialize);
+      const cached = await connection.router.agent.request(acp.methods.agent.session.load, {
+        sessionId: created.sessionId,
+        cwd: "/ignored",
+        mcpServers: [],
+      });
+      expect(cached.configOptions?.[0]).toMatchObject({ currentValue: "full" });
+      expect(cached.modes?.currentModeId).toBe("full");
+      expect(readChildEvents(dir).filter((event) => event.method === "spawn")).toHaveLength(1);
+      expect(readChildEvents(dir).filter((event) => event.method === "session/load")).toHaveLength(
+        0,
+      );
+      const before = readChildEvents(dir).find((event) => event.method === "spawn")?.pid;
+      await bridge.disposeAllSessions();
+      if (before) await expectChildStopped(before);
+      connection.outer.close();
+      connection.router.close();
+      bridge = createBridgeAgentApp({
+        dir,
+        registrySlug: FAKE_SLUG,
+        resolveDistribution: () => ({
+          command: process.execPath,
+          args: [FIXTURE_PATH, "--policies"],
+        }),
+      });
+      connection = connectRouter(bridge);
+      await connection.router.agent.request(acp.methods.agent.initialize, initialize);
+      const restored = await connection.router.agent.request(acp.methods.agent.session.load, {
+        sessionId: created.sessionId,
+        cwd: "/ignored",
+        mcpServers: [],
+      });
+      expect(restored.configOptions?.[0]).toMatchObject({ currentValue: "full" });
+      expect(restored.modes?.currentModeId).toBe("full");
+      const load = readChildEvents(dir).find((event) => event.method === "session/load");
+      expect(load?.params).toMatchObject({ cwd: dir, mcpServers: [], additionalDirectories: [] });
+    } finally {
+      await bridge.disposeAllSessions();
+      connection.outer.close();
+      connection.router.close();
+    }
+  });
+
+  it("rejects unknown/foreign sessions and stale choices without spawning or dispatching a setter", async () => {
+    const bridge = policyBridge();
+    const connection = connectRouter(bridge);
+    try {
+      await connection.router.agent.request(acp.methods.agent.initialize, initialize);
+      await expect(
+        connection.router.agent.request(acp.methods.agent.session.setMode, {
+          sessionId: "unknown",
+          modeId: "full",
+        }),
+      ).rejects.toThrow("no active bridge session");
+      await expect(
+        connection.router.agent.request(acp.methods.agent.session.setConfigOption, {
+          sessionId: "unknown",
+          configId: "permission_mode",
+          value: "full",
+        }),
+      ).rejects.toThrow("no active bridge session");
+      expect(readChildEvents(dir)).toEqual([]);
+      const { sessionId } = await connection.router.agent.request(acp.methods.agent.session.new, {
+        cwd: "/",
+        mcpServers: [],
+      });
+      await expect(
+        connection.router.agent.request(acp.methods.agent.session.setMode, {
+          sessionId,
+          modeId: "invented",
+        }),
+      ).rejects.toThrow("not offered");
+      await expect(
+        connection.router.agent.request(acp.methods.agent.session.setConfigOption, {
+          sessionId,
+          configId: "permission_mode",
+          value: "invented",
+        }),
+      ).rejects.toThrow("not offered");
+      await expect(
+        connection.router.agent.request(acp.methods.agent.session.setMode, {
+          sessionId,
+          modeId: "full",
+          _meta: { registrySlug: "foreign-agent" },
+        }),
+      ).rejects.toThrow("registrySlug");
+      expect(
+        readChildEvents(dir).filter((event) => event.method.startsWith("session/set")),
+      ).toEqual([]);
+    } finally {
+      await bridge.disposeAllSessions();
+      connection.outer.close();
+      connection.router.close();
+    }
+  });
+
+  it.each(["setConfigOption", "setMode"] as const)(
+    "keeps cached choices unchanged when the child rejects %s",
+    async (method) => {
+      const bridge = policyBridge(["--reject-policy"]);
+      const connection = connectRouter(bridge);
+      try {
+        await connection.router.agent.request(acp.methods.agent.initialize, initialize);
+        const { sessionId } = await connection.router.agent.request(acp.methods.agent.session.new, {
+          cwd: "/",
+          mcpServers: [],
+        });
+        const operation =
+          method === "setMode"
+            ? connection.router.agent.request(acp.methods.agent.session.setMode, {
+                sessionId,
+                modeId: "full",
+              })
+            : connection.router.agent.request(acp.methods.agent.session.setConfigOption, {
+                sessionId,
+                configId: "permission_mode",
+                value: "full",
+              });
+        await expect(operation).rejects.toThrow("Policy locked");
+        const restored = await connection.router.agent.request(acp.methods.agent.session.load, {
+          sessionId,
+          cwd: "/",
+          mcpServers: [],
+        });
+        expect(restored.modes?.currentModeId).toBe("default");
+        expect(restored.configOptions?.[0]).toMatchObject({ currentValue: "default" });
+      } finally {
+        await bridge.disposeAllSessions();
+        connection.outer.close();
+        connection.router.close();
+      }
+    },
+  );
+
+  it("keeps newer child mode/config notifications authoritative over stale setter responses", async () => {
+    const bridge = policyBridge(["--mode-notify-default", "--config-notify-default"]);
+    const connection = connectRouter(bridge);
+    try {
+      await connection.router.agent.request(acp.methods.agent.initialize, initialize);
+      const { sessionId } = await connection.router.agent.request(acp.methods.agent.session.new, {
+        cwd: "/",
+        mcpServers: [],
+      });
+      const changed = await connection.router.agent.request(
+        acp.methods.agent.session.setConfigOption,
+        { sessionId, configId: "permission_mode", value: "full" },
+      );
+      expect(changed.configOptions[0]).toMatchObject({ currentValue: "default" });
+      await connection.router.agent.request(acp.methods.agent.session.setMode, {
+        sessionId,
+        modeId: "full",
+      });
+      const restored = await connection.router.agent.request(acp.methods.agent.session.load, {
+        sessionId,
+        cwd: "/",
+        mcpServers: [],
+      });
+      expect(restored.modes?.currentModeId).toBe("default");
+      expect(restored.configOptions?.[0]).toMatchObject({ currentValue: "default" });
+    } finally {
+      await bridge.disposeAllSessions();
+      connection.outer.close();
+      connection.router.close();
+    }
+  });
+
+  it("retains mode/config notifications emitted during actual child session/load over the older response snapshot", async () => {
+    const bridge = policyBridge(["--load-notify-default"]);
+    writeFileSync(
+      join(dir, ".fake-stdio-session.json"),
+      JSON.stringify({
+        sessionId: "sess_fake_stdio_1",
+        turns: 0,
+        policy: "full",
+        mode: "full",
+      }),
+    );
+    const connection = connectRouter(bridge);
+    try {
+      await connection.router.agent.request(acp.methods.agent.initialize, initialize);
+      const params: acp.LoadSessionRequest = {
+        sessionId: "sess_fake_stdio_1",
+        cwd: "/",
+        mcpServers: [],
+      };
+      const loaded = await connection.router.agent.request(acp.methods.agent.session.load, params);
+      expect(loaded.modes?.currentModeId).toBe("default");
+      expect(loaded.configOptions?.[0]).toMatchObject({ currentValue: "default" });
+      const cached = await connection.router.agent.request(acp.methods.agent.session.load, params);
+      expect(cached).toEqual(loaded);
+      expect(readChildEvents(dir).filter((event) => event.method === "session/load")).toHaveLength(
+        1,
+      );
+      expect(readChildEvents(dir).filter((event) => event.method === "session/new")).toHaveLength(
+        0,
+      );
+    } finally {
+      await bridge.disposeAllSessions();
+      connection.outer.close();
+      connection.router.close();
+    }
+  });
+
+  it("serializes setters with load and prompt while a child config request is still pending", async () => {
+    const bridge = policyBridge(["--hold-config"]);
+    const connection = connectRouter(bridge);
+    try {
+      await connection.router.agent.request(acp.methods.agent.initialize, initialize);
+      const { sessionId } = await connection.router.agent.request(acp.methods.agent.session.new, {
+        cwd: "/",
+        mcpServers: [],
+      });
+      const setting = connection.router.agent.request(acp.methods.agent.session.setConfigOption, {
+        sessionId,
+        configId: "permission_mode",
+        value: "full",
+      });
+      await expect
+        .poll(() =>
+          readChildEvents(dir).some((event) => event.method === "session/set_config_option"),
+        )
+        .toBe(true);
+      await expect(
+        connection.router.agent.request(acp.methods.agent.session.load, {
+          sessionId,
+          cwd: "/",
+          mcpServers: [],
+        }),
+      ).rejects.toThrow("active prompt");
+      await expect(
+        connection.router.agent.request(acp.methods.agent.session.prompt, {
+          sessionId,
+          prompt: [{ type: "text", text: "hi" }],
+        }),
+      ).rejects.toThrow("active prompt");
+      await expect(
+        connection.router.agent.request(acp.methods.agent.session.setMode, {
+          sessionId,
+          modeId: "full",
+        }),
+      ).rejects.toThrow("configuration request");
+      writeFileSync(join(dir, ".fake-config-release"), "release");
+      await setting;
+      expect(
+        readChildEvents(dir).filter((event) => event.method === "session/prompt"),
+      ).toHaveLength(0);
+    } finally {
+      await bridge.disposeAllSessions();
+      connection.outer.close();
+      connection.router.close();
+    }
+  });
 
   it("spawns a real subprocess on session/new and relays session/update + session/request_permission across both hops on session/prompt", async () => {
     dir = mkdtempSync(join(tmpdir(), "acprouter-bridge-agent-test-"));
@@ -160,6 +466,66 @@ describe("createBridgeAgentApp", () => {
     } finally {
       outerConnection.close();
       router.close();
+    }
+  });
+
+  it("advertises and forwards real child form requests without changing schema or parallel answers", async () => {
+    dir = mkdtempSync(join(tmpdir(), "acprouter-bridge-form-test-"));
+    const bridge = createBridgeAgentApp({
+      dir,
+      registrySlug: FAKE_SLUG,
+      resolveDistribution: fakeResolveDistribution,
+    });
+    let router: acp.ClientConnection | undefined;
+    const forms: acp.CreateElicitationRequest[] = [];
+    const outer = bridge.app.connect(
+      acp
+        .client({ name: "router-form-test" })
+        .onConnect((connection) => {
+          router = connection;
+        })
+        .onRequest(acp.methods.client.session.requestPermission, () => ({
+          outcome: { outcome: "cancelled" as const },
+        }))
+        .onRequest("elicitation/create", ({ params }) => {
+          forms.push(params);
+          return { action: "accept" as const, content: { answer: String(params._meta?.original) } };
+        }),
+    );
+    if (!router) throw new Error("No router connection");
+    const client = router as acp.ClientConnection;
+    try {
+      await client.agent.request(acp.methods.agent.initialize, initialize);
+      const session = await client.agent.request(acp.methods.agent.session.new, {
+        cwd: "/must-be-ignored",
+        mcpServers: [],
+      });
+      await client.agent.request(acp.methods.agent.session.prompt, {
+        sessionId: session.sessionId,
+        prompt: [{ type: "text", text: "form-questions" }],
+      });
+      expect(forms).toHaveLength(2);
+      expect(forms[0]).toMatchObject({
+        mode: "form",
+        requestedSchema: { required: ["answer"], properties: { answer: { title: "first" } } },
+        _meta: { original: "first" },
+      });
+      const childEvents = readChildEvents(dir);
+      expect(
+        childEvents.find((event) => event.method === "initialize")?.params?.clientCapabilities,
+      ).toMatchObject({ elicitation: { form: {}, url: {} } });
+      expect(
+        childEvents.find((event) => event.method === "elicitation-responses")?.params,
+      ).toMatchObject({
+        replies: [
+          { result: { action: "accept", content: { answer: "first" } } },
+          { result: { action: "accept", content: { answer: "second" } } },
+        ],
+      });
+    } finally {
+      await bridge.disposeAllSessions();
+      outer.close();
+      client.close();
     }
   });
 
@@ -308,6 +674,43 @@ describe("createBridgeAgentApp", () => {
     } finally {
       outerConnection.close();
       router.close();
+    }
+  });
+
+  it("preserves inline image bytes and MIME type through the real spawned agent stdio", async () => {
+    dir = mkdtempSync(join(tmpdir(), "acprouter-image-stdio-test-"));
+    const bridge = createBridgeAgentApp({
+      dir,
+      registrySlug: FAKE_SLUG,
+      resolveDistribution: fakeResolveDistribution,
+    });
+    const { router, outer } = connectRouter(bridge);
+    try {
+      await router.agent.request(acp.methods.agent.initialize, initialize);
+      const created = await router.agent.request(acp.methods.agent.session.new, {
+        cwd: dir,
+        mcpServers: [],
+      });
+      expect(created._meta?.promptCapabilities).toMatchObject({ image: true });
+      const prompt: acp.ContentBlock[] = [
+        { type: "text", text: "Read this uploaded image" },
+        {
+          type: "image",
+          data: Buffer.from("exact-inline-image-stdio-bytes").toString("base64"),
+          mimeType: "image/png",
+        },
+        { type: "text", text: "Describe its content" },
+      ];
+      await router.agent.request(acp.methods.agent.session.prompt, {
+        sessionId: created.sessionId,
+        prompt,
+      });
+      const received = readChildEvents(dir).find((event) => event.method === "session/prompt");
+      expect(received?.params?.prompt).toEqual(prompt);
+    } finally {
+      outer.close();
+      router.close();
+      await bridge.disposeAllSessions();
     }
   });
 

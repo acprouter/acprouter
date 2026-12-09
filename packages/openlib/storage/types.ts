@@ -112,8 +112,9 @@ export interface IStorage {
    * Generate presigned URL for uploading file (PUT)
    *
    * `options` is optional and additive: an adapter that can bind more of the
-   * request into the signature (S3) does so, one that cannot (local relay)
-   * ignores it. Callers must therefore still verify the stored object after the
+   * request into the signature (S3) does so. The local relay carries the expected
+   * length in its URL and validates the received bytes, without a signature.
+   * Callers must therefore still verify the stored object after the
    * upload (`getObjectMetadata`) — the signature narrows what a client can send,
    * it is not the check.
    */
@@ -180,6 +181,16 @@ export interface IStorage {
   ): Promise<string>;
 
   completeMultipartUpload(key: string, uploadId: string, parts: MultipartPart[]): Promise<void>;
+
+  /**
+   * The parts the store actually holds for an in-progress multipart upload,
+   * with the ETag the STORE recorded, sorted by part number. Completion uses
+   * this instead of client-reported ETags: a browser can only read a part's
+   * `ETag` response header when the bucket's CORS exposes it, which is a
+   * per-bucket setting the app cannot rely on (Busabase Cloud's production R2
+   * bucket does not expose it).
+   */
+  listMultipartParts(key: string, uploadId: string): Promise<MultipartPart[]>;
 
   abortMultipartUpload(key: string, uploadId: string): Promise<void>;
 }

@@ -10,8 +10,8 @@
  * - `/llms-full.txt`: optional short intro, then the processed Markdown of every docs page, then
  *   the content index.
  *
- * Neither the docs nor the content index is worth failing the file over: if generating either
- * throws, that part is left out and the rest is served.
+ * Historically a failed docs/content generator is omitted. Apps with runtime response wrappers
+ * can opt into strict docs so an incomplete documentation file is never cached as successful.
  *
  * Lives in `openlib/seo` next to the index formatter it builds on. It is kept off the
  * `openlib/seo` barrel because it imports `fumadocs-core/source` at runtime, which the pure
@@ -19,6 +19,13 @@
  */
 import { type LoaderConfig, type LoaderOutput, llms, type Page } from "fumadocs-core/source";
 import { notFound } from "next/navigation";
+import { createCanonicalUrlHelpers } from "../i18n/canonical-url";
+import {
+  countUnresolvedLlmsImages,
+  needsLlmsImageSources,
+  resolveLlmsImageSources,
+  restoreLlmsImageSources,
+} from "./llms-images";
 import { appendLlmsIndex, type LlmsIndexContent, withLlmsIndex } from "./llms-index";
 
 /** Text that may refer to the site's own URLs. */
@@ -41,6 +48,12 @@ export interface LlmsRoutesOptions<C extends LoaderConfig = LoaderConfig> {
   docsTitleFallback?: string;
   /** The docs source's default (fallback) language. Default `en`. */
   defaultLanguage?: string;
+  /** Keep legacy exports by default; fail mode also validates compiled image references. */
+  docsErrorMode?: "omit" | "fail";
+  /** Identify the actual HTML owner and language of Markdown exports. Opt-in per application. */
+  docsCanonicalMetadata?: boolean;
+  /** Point generated documentation entries directly at readable Markdown. HTML links stay the default. */
+  docsIndexLinks?: "html" | "markdown";
 }
 
 export interface LlmsRoutes {
@@ -52,8 +65,8 @@ export interface LlmsRoutes {
   docText: (page: Page) => Promise<string>;
   /**
    * GET handler for `/llms.mdx/docs/[[...slug]]` and `/llms.mdx/[lang]/docs/[[...slug]]` — the
-   * page behind a docs URL ending in `.mdx` (the docs page's "Copy Markdown"). 404 when the
-   * page does not exist in that locale.
+   * page behind a docs URL ending in `.mdx` (the docs page's "Copy Markdown"). Missing pages
+   * answer 404; locale fallbacks stay readable and opt-in metadata identifies their real owner.
    */
   docMarkdown: (params: Promise<{ lang?: string; slug?: string[] }>) => Promise<Response>;
 }
@@ -72,21 +85,96 @@ type ProcessedTextData = { getText: (type: "processed") => Promise<string> };
 const hasProcessedText = (data: object): data is ProcessedTextData =>
   "getText" in data && typeof data.getText === "function";
 
+type DocsPhase =
+  | "processed-text"
+  | "image-sources"
+  | "image-validation"
+  | "index"
+  | "pages"
+  | "lookup";
+
+/** Deliberately carries no upstream error, filesystem path, body or authored expression. */
+export class LlmsDocsGenerationError extends Error {
+  readonly pageUrl?: string;
+
+  constructor(
+    readonly phase: DocsPhase,
+    pageUrl?: string,
+    readonly unresolvedImageCount?: number,
+  ) {
+    super(
+      phase === "image-validation"
+        ? "Unresolved compiled documentation image"
+        : "Documentation generation failed",
+    );
+    this.name = "LlmsDocsGenerationError";
+    this.pageUrl = safePageUrl(pageUrl);
+  }
+}
+
+const safePageUrl = (url: string | undefined): string | undefined => {
+  if (!url) return undefined;
+  try {
+    // Page identity is public routing information. Queries, fragments and credentials never log.
+    const parsed = new URL(url, "https://docs.invalid");
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+      ? parsed.pathname
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const logDocsFailure = (error: unknown, phase: DocsPhase, pageUrl?: string) => {
+  const metadata = error instanceof LlmsDocsGenerationError ? error : undefined;
+  console.warn("[llms.txt] Documentation generation failed", {
+    phase: metadata?.phase ?? phase,
+    pageUrl: safePageUrl(metadata?.pageUrl ?? pageUrl),
+    unresolvedImageCount: metadata?.unresolvedImageCount,
+  });
+};
+
 /**
  * A Fumadocs page as Markdown for LLMs: `# Title (url)` and its processed Markdown (needs
- * `postprocess.includeProcessedMarkdown: true` in source.config.ts). Virtual OpenAPI pages have
- * no Markdown body: title and description only.
+ * `postprocess.includeProcessedMarkdown: true` in source.config.ts). Virtual OpenAPI pages may
+ * provide their own processed text; otherwise they retain the title/description fallback.
+ * Strict image validation is opt-in for apps with the corresponding image compiler plugin.
  */
 export const getLlmsDocText = async (
   page: Page,
   titleFallback = "Documentation",
+  strictImages = false,
 ): Promise<string> => {
   const { data } = page;
-  if (page.type === "openapi" || !hasProcessedText(data)) {
+  if (!hasProcessedText(data)) {
     const description = data.description ? `\n\n${data.description}` : "";
     return `# ${data.title ?? titleFallback} (${page.url})${description}`;
   }
-  return `# ${data.title} (${page.url})\n\n${await data.getText("processed")}`;
+  let processed: string;
+  try {
+    processed = await data.getText("processed");
+  } catch {
+    throw new LlmsDocsGenerationError("processed-text", page.url);
+  }
+  const needsSources = needsLlmsImageSources(processed);
+  // Apps which have not opted into strict Docs retain their existing unmapped exports.
+  if (!strictImages && !needsSources)
+    return `# ${data.title ?? titleFallback} (${page.url})\n\n${processed}`;
+  let assets: unknown;
+  if (needsSources) {
+    try {
+      assets = await resolveLlmsImageSources(data);
+    } catch {
+      throw new LlmsDocsGenerationError("image-sources", page.url);
+    }
+  }
+  const restored = restoreLlmsImageSources(processed, assets);
+  const unresolvedImageCount = strictImages
+    ? countUnresolvedLlmsImages(restored)
+    : Number(needsLlmsImageSources(restored));
+  if (unresolvedImageCount)
+    throw new LlmsDocsGenerationError("image-validation", page.url, unresolvedImageCount);
+  return `# ${data.title ?? titleFallback} (${page.url})\n\n${restored}`;
 };
 
 /**
@@ -140,16 +228,63 @@ const pruneFallbackNodes = <C extends LoaderConfig>(
  * `## <heading>` instead. A non-default locale lists only its real translations (its fallback
  * pages are the default-locale files again); a locale left with no pages is skipped, and a
  * source with no pages at all yields `""`.
+ * Supplying a Markdown base URL converts only source-backed page nodes, without mutating the
+ * loader or rewriting Markdown strings; Fumadocs still owns labels, descriptions and escaping.
  */
 export const getLlmsDocsIndex = <C extends LoaderConfig>(
   docsSource: LoaderOutput<C>,
   defaultLanguage = "en",
+  markdownBaseUrl?: string,
 ): string => {
-  const generator = llms(docsSource);
   const languages = docsSource.getLanguages();
+  let indexSource = docsSource;
+  if (markdownBaseUrl) {
+    const baseUrl = markdownBaseUrl.replace(/\/+$/, "");
+    const origin = new URL(baseUrl).origin;
+    const { getCanonicalUrl, canonicalizeDefaultLocalePath } = createCanonicalUrlHelpers({
+      defaultLocale: defaultLanguage,
+      supportedLocales: languages.map(({ language }) => language),
+    });
+    const markdownNodes = (nodes: readonly TreeNode[], language?: string): TreeNode[] =>
+      nodes.map((node) => {
+        if (node.type === "folder") {
+          return {
+            ...node,
+            index: node.index && (markdownNodes([node.index], language)[0] as PageNode),
+            children: markdownNodes(node.children, language),
+          };
+        }
+        if (node.type !== "page" || node.external) return node;
+        const page = docsSource.getNodePage(node, language);
+        // A manually added Home/Demo/GitHub link is navigation, not a docs representation.
+        if (!page) return node;
+        const url = new URL(node.url, baseUrl);
+        const pageUrl = new URL(page.url, baseUrl);
+        if (
+          url.origin !== origin ||
+          pageUrl.origin !== origin ||
+          canonicalizeDefaultLocalePath(url.pathname) !==
+            canonicalizeDefaultLocalePath(pageUrl.pathname)
+        )
+          return node;
+        const markdown = new URL(getCanonicalUrl(baseUrl, url.pathname));
+        markdown.pathname += ".mdx";
+        markdown.search = url.search;
+        markdown.hash = url.hash;
+        return { ...node, url: markdown.href };
+      });
+    indexSource = {
+      ...docsSource,
+      getPageTree: (language) => {
+        const tree = docsSource.getPageTree(language);
+        return { ...tree, children: markdownNodes(tree.children, language) };
+      },
+    };
+  }
+  const generator = llms(indexSource);
   const renderLanguage = (language: string): string => {
     if (language === defaultLanguage) return generator.index(language);
-    const tree = docsSource.getPageTree(language);
+    const tree = indexSource.getPageTree(language);
     const children = pruneFallbackNodes(docsSource, tree.children, language, defaultLanguage);
     if (children.length === 0) return "";
     const title = typeof tree.name === "string" ? tree.name : "";
@@ -174,12 +309,25 @@ export const getLlmsDocsIndex = <C extends LoaderConfig>(
     .replace(/^# /gm, "### ");
 };
 
-/** Run a generator, or log and return `""` if it throws. */
-const orEmpty = async (label: string, generate: () => string | Promise<string>) => {
+const docsUnavailable = () =>
+  new Response("Documentation temporarily unavailable", {
+    status: 503,
+    headers: { ...TEXT_HEADERS, "Cache-Control": "no-store", "Retry-After": "60" },
+  });
+
+/** Only Docs failures use this boundary; brand text and other program errors still propagate. */
+const orEmpty = async (
+  generate: () => string | Promise<string>,
+  mode: "omit" | "fail",
+  phase: DocsPhase,
+) => {
   try {
     return await generate();
   } catch (error) {
-    console.warn(`[llms.txt] Could not generate the ${label}; leaving it out`, error);
+    logDocsFailure(error, phase);
+    if (mode === "fail") {
+      return docsUnavailable();
+    }
     return "";
   }
 };
@@ -193,9 +341,42 @@ export const createLlmsRoutes = <C extends LoaderConfig>({
   docsHeading = "Documentation",
   docsTitleFallback = "Documentation",
   defaultLanguage = "en",
+  docsErrorMode = "omit",
+  docsCanonicalMetadata = false,
+  docsIndexLinks = "html",
 }: LlmsRoutesOptions<C>): LlmsRoutes => {
   const baseUrl = rawBaseUrl.replace(/\/+$/, "");
-  const docText = (page: Page) => getLlmsDocText(page, docsTitleFallback);
+  const canonicalUrls = docsCanonicalMetadata
+    ? createCanonicalUrlHelpers({
+        defaultLocale: defaultLanguage,
+        supportedLocales: docsSource?.getLanguages().map(({ language }) => language) ?? [
+          defaultLanguage,
+        ],
+      })
+    : undefined;
+  const docRepresentation = (page: Page) => {
+    if (!canonicalUrls) return { page };
+    let owner = page;
+    // Fumadocs fallback records share the default page's data object. Use that
+    // owner's HTML identity/language in export metadata and the leading title URL;
+    // processed body links remain authored, not rewritten relative to this URL.
+    if (docsSource && !isOwnLocalePage(docsSource, page, page.locale, defaultLanguage)) {
+      const defaultPage = docsSource.getPage(page.slugs, defaultLanguage);
+      if (!defaultPage) throw new LlmsDocsGenerationError("lookup", page.url);
+      owner = defaultPage;
+    }
+    // appConfig supplies the trusted publication origin: a preview request's host
+    // must not become the canonical identity of the published documentation.
+    const canonicalUrl = canonicalUrls.getCanonicalUrl(baseUrl, owner.url);
+    return {
+      page: { ...owner, url: canonicalUrl },
+      canonicalUrl,
+      language: owner.locale ?? defaultLanguage,
+    };
+  };
+  const renderDocText = (page: Page) =>
+    getLlmsDocText(page, docsTitleFallback, docsErrorMode === "fail");
+  const docText = (page: Page) => renderDocText(docRepresentation(page).page);
 
   const withContentIndex = (text: string) =>
     loadIndex ? withLlmsIndex(text, loadIndex, { baseUrl }) : Promise.resolve(text);
@@ -207,28 +388,72 @@ export const createLlmsRoutes = <C extends LoaderConfig>({
     docText,
     docMarkdown: async (params) => {
       const { lang, slug } = await params;
-      const page = docsSource?.getPage(slug, lang);
+      let page: Page | undefined;
+      try {
+        page = docsSource?.getPage(slug, lang);
+      } catch (error) {
+        if (docsErrorMode === "fail") {
+          logDocsFailure(error, "lookup");
+          return docsUnavailable();
+        }
+        throw error;
+      }
       if (!page) notFound();
-      return new Response(await docText(page), { headers: MARKDOWN_HEADERS });
+      try {
+        const representation = docRepresentation(page);
+        const text = await renderDocText(representation.page);
+        return new Response(text, {
+          headers: {
+            ...MARKDOWN_HEADERS,
+            ...(representation.canonicalUrl
+              ? {
+                  Link: `<${representation.canonicalUrl}>; rel="canonical"`,
+                  "Content-Language": representation.language,
+                }
+              : {}),
+          },
+        });
+      } catch (error) {
+        if (docsErrorMode === "fail") {
+          logDocsFailure(error, "processed-text", page.url);
+          return docsUnavailable();
+        }
+        throw error;
+      }
     },
     llmsTxt: async () => {
       const docsIndex = docsSource
-        ? await orEmpty("docs index", () => getLlmsDocsIndex(docsSource, defaultLanguage))
+        ? await orEmpty(
+            () =>
+              getLlmsDocsIndex(
+                docsSource,
+                defaultLanguage,
+                docsIndexLinks === "markdown" ? baseUrl : undefined,
+              ),
+            docsErrorMode,
+            "index",
+          )
         : "";
+      if (docsIndex instanceof Response) return docsIndex;
       const docsSection = docsIndex ? `## ${docsHeading}\n\n${docsIndex}` : "";
       return respond(joinBlocks(resolveText(intro, baseUrl), docsSection));
     },
     llmsFullTxt: async () => {
       const docsText = docsSource
-        ? await orEmpty("full docs text", async () => {
-            // Real translations only: a fallback page is the default-locale text again.
-            const pages = docsSource
-              .getPages()
-              .filter((page) => isOwnLocalePage(docsSource, page, page.locale, defaultLanguage));
-            const texts = await Promise.all(pages.map(docText));
-            return texts.join("\n\n");
-          })
+        ? await orEmpty(
+            async () => {
+              // Real translations only: a fallback page is the default-locale text again.
+              const pages = docsSource
+                .getPages()
+                .filter((page) => isOwnLocalePage(docsSource, page, page.locale, defaultLanguage));
+              const texts = await Promise.all(pages.map(docText));
+              return texts.join("\n\n");
+            },
+            docsErrorMode,
+            "pages",
+          )
         : "";
+      if (docsText instanceof Response) return docsText;
       return respond(joinBlocks(resolveText(fullIntro, baseUrl), docsText));
     },
   };

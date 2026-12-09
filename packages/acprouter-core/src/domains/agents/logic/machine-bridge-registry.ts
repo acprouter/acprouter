@@ -31,6 +31,9 @@ import type { ClientConnection } from "@agentclientprotocol/sdk";
 export interface MachineBridge {
   readonly connection: ClientConnection;
   readonly connectedAt: Date;
+  readonly sessions: Set<string>;
+  readonly pendingCreations: Set<symbol>;
+  readonly earlyUpdates: Array<{ sessionId: string; bytes: number; publish: () => void }>;
 }
 
 type GlobalWithMachineBridges = typeof globalThis & {
@@ -46,7 +49,72 @@ function getRegistry(): Map<string, MachineBridge> {
 }
 
 export function registerMachineBridge(machineId: string, connection: ClientConnection): void {
-  getRegistry().set(machineId, { connection, connectedAt: new Date() });
+  getRegistry().set(machineId, {
+    connection,
+    connectedAt: new Date(),
+    sessions: new Set(),
+    pendingCreations: new Set(),
+    earlyUpdates: [],
+  });
+}
+
+export function isMachineSessionBound(
+  machineId: string,
+  connection: ClientConnection,
+  sessionId: string,
+): boolean {
+  const bridge = getRegistry().get(machineId);
+  return bridge?.connection === connection && bridge.sessions.has(sessionId);
+}
+
+/** Only a server-authorized new/load path may add a source target mapping. */
+export function rememberMachineSession(
+  machineId: string,
+  connection: ClientConnection,
+  sessionId: string,
+): void {
+  const bridge = getRegistry().get(machineId);
+  if (bridge?.connection === connection) bridge.sessions.add(sessionId);
+}
+
+/** Correlate early notifications after a validated creation response, never by self-reported target alone. */
+export function beginMachineSessionCreation(
+  machineId: string,
+  connection: ClientConnection,
+): (sessionId?: string) => void {
+  const bridge = getRegistry().get(machineId);
+  if (bridge?.connection !== connection) throw new Error("Machine source is no longer active.");
+  const intent = Symbol("native creation");
+  bridge.pendingCreations.add(intent);
+  return (sessionId) => {
+    if (!bridge.pendingCreations.delete(intent)) return;
+    if (getRegistry().get(machineId) !== bridge) return;
+    if (sessionId) {
+      bridge.sessions.add(sessionId);
+      for (const event of bridge.earlyUpdates) if (event.sessionId === sessionId) event.publish();
+      for (let index = bridge.earlyUpdates.length - 1; index >= 0; index -= 1)
+        if (bridge.earlyUpdates[index]?.sessionId === sessionId)
+          bridge.earlyUpdates.splice(index, 1);
+    }
+    if (!bridge.pendingCreations.size) bridge.earlyUpdates.length = 0;
+  };
+}
+
+export function bufferMachineSessionUpdate(
+  machineId: string,
+  connection: ClientConnection,
+  sessionId: string,
+  bytes: number,
+  publish: () => void,
+): void {
+  const bridge = getRegistry().get(machineId);
+  if (bridge?.connection !== connection || !bridge.pendingCreations.size) return;
+  if (
+    bridge.earlyUpdates.length >= 32 ||
+    bridge.earlyUpdates.reduce((total, item) => total + item.bytes, 0) + bytes > 256 * 1024
+  )
+    return;
+  bridge.earlyUpdates.push({ sessionId, bytes, publish });
 }
 
 /**

@@ -18,7 +18,9 @@ import {
   acceptMachineBridgeConnection,
   MACHINE_BRIDGE_CLOSE_CODE,
 } from "./machine-bridge-connection";
+import { getMachineBridge, rememberMachineSession } from "./machine-bridge-registry";
 import { listMachines, mintEnrollmentToken, redeemEnrollmentToken } from "./machines-logic";
+import { registerSessionElicitationHandler } from "./session-elicitation-relay";
 import {
   answerSessionPermission,
   DEFAULT_PERMISSION_TIMEOUT_MS,
@@ -374,7 +376,122 @@ describe("acceptMachineBridgeConnection", () => {
    */
   let sessionSeq = 0;
 
+  async function bindRelayFixtureSession(machineId: string, sessionId: string) {
+    const agentId = `relay_fixture_${crypto.randomUUID()}`;
+    await db.insert(acprouterAgents).values({
+      id: agentId,
+      machineId,
+      ownerId: "local",
+      kind: "bridged",
+      registrySlug: "test",
+      label: "Relay fixture",
+      status: "connected",
+    });
+    await db.insert(acprouterAgentSessions).values({ id: sessionId, agentId, status: "active" });
+    await waitFor(async () => Boolean(getMachineBridge(machineId)));
+    const bridge = getMachineBridge(machineId);
+    if (!bridge) throw new Error("Missing fixture bridge");
+    rememberMachineSession(machineId, bridge.connection, sessionId);
+  }
+
   describe("session relay routing (task #11)", () => {
+    it("rejects an authenticated machine forging another source's session update, approval, or form", async () => {
+      const victim = await createMachine();
+      const victimSource = await connectFakeMachine(victim, buildFakeMachineAgent());
+      const attacker = await createMachine();
+      const attackerSource = await connectFakeMachine(attacker, buildFakeMachineAgent());
+      const sessionId = `victim_${crypto.randomUUID()}`;
+      await bindRelayFixtureSession(victim, sessionId);
+      await waitFor(async () => Boolean(getMachineBridge(attacker)));
+      let forms = 0;
+      const stop = registerSessionElicitationHandler(sessionId, async () => {
+        forms += 1;
+        return { action: "accept", content: {} };
+      });
+      try {
+        await attackerSource.agentConnection.client.notify(acp.methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "forged" },
+          },
+        });
+        expect(
+          await attackerSource.agentConnection.client.request(
+            acp.methods.client.session.requestPermission,
+            {
+              sessionId,
+              toolCall: { toolCallId: "forged" },
+              options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+            },
+          ),
+        ).toEqual({ outcome: { outcome: "cancelled" } });
+        expect(
+          await attackerSource.agentConnection.client.request("elicitation/create", {
+            sessionId,
+            mode: "form",
+            message: "forged",
+            requestedSchema: { type: "object", properties: {} },
+          }),
+        ).toEqual({ action: "decline" });
+        expect(forms).toBe(0);
+        const rows = await db.select().from(acprouterAgentSessionEvents);
+        expect(rows).toEqual([]);
+      } finally {
+        stop();
+        for (const source of [victimSource, attackerSource]) {
+          source.cliSocket.close();
+          source.agentConnection.close();
+        }
+      }
+    });
+
+    it("commits bounded early session notifications only after the native creation target is validated", async () => {
+      const machineId = await createMachine();
+      const sessionId = `early_${crypto.randomUUID()}`;
+      const app = acp
+        .agent({ name: "early-source" })
+        .onRequest(acp.methods.agent.initialize, () => ({
+          protocolVersion: acp.PROTOCOL_VERSION,
+          agentCapabilities: {},
+          authMethods: [],
+        }))
+        .onRequest(acp.methods.agent.session.new, async (ctx) => {
+          for (const target of ["unrelated-target", sessionId])
+            await ctx.client.notify(acp.methods.client.session.update, {
+              sessionId: target,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "early config" },
+              },
+            });
+          return { sessionId };
+        });
+      const source = await connectFakeMachine(machineId, app);
+      await waitFor(async () => Boolean(getMachineBridge(machineId)));
+      const agentId = `early_agent_${crypto.randomUUID()}`;
+      await db.insert(acprouterAgents).values({
+        id: agentId,
+        machineId,
+        ownerId: "local",
+        kind: "bridged",
+        registrySlug: "test",
+        label: "Early fixture",
+        status: "connected",
+      });
+      try {
+        expect((await startAgentSession(db, agentId)).sessionId).toBe(sessionId);
+        await waitFor(
+          async () => (await db.select().from(acprouterAgentSessionEvents)).length === 1,
+        );
+        const rows = await db.select().from(acprouterAgentSessionEvents);
+        expect(rows[0]?.sessionId).toBe(sessionId);
+      } finally {
+        source.cliSocket.close();
+        source.agentConnection.close();
+      }
+    });
+
     it("routes session/update and a permission request only to the session a browser is watching, and a real in-time answer delivers exactly {outcome:{outcome:'selected',optionId}} to the spawned agent", async () => {
       const machineId = await createMachine();
       const { cliSocket, agentConnection } = await connectFakeMachine(
@@ -382,6 +499,8 @@ describe("acceptMachineBridgeConnection", () => {
         buildFakeMachineAgent(),
       );
       await waitFor(async () => (await statusOf(machineId)) === "online");
+
+      await bindRelayFixtureSession(machineId, "sess_relay_1");
 
       const watcher = watchSession("sess_relay_1");
 
@@ -421,16 +540,8 @@ describe("acceptMachineBridgeConnection", () => {
         options: [{ optionId: "allow" }, { optionId: "deny" }],
       });
 
-      // Stands in for the browser's oRPC `sessions.answerPermission` call —
-      // `sessions-logic.ts#answerAgentSessionPermission` is a thin wrapper
-      // around exactly this function. `sess_relay_1` has no real
-      // `acprouter_agent_sessions` row (this test drives the relay directly,
-      // bypassing `startAgentSession`) — task #12's fire-and-forget
-      // persistence write for it fails on a FK violation and is logged, not
-      // thrown, which is exactly the "never affects relay behavior" property
-      // under test elsewhere; not asserted here since this test is about the
-      // relay, not persistence (see the new `session-events-logic`/
-      // `session-status-logic` integration tests for that).
+      // The source fixture has a real durable machine/session binding, as a
+      // normal session/new would create before a prompt can request approval.
       expect(answerSessionPermission(Promise.resolve(db), "sess_relay_1", "deny")).toBe(true);
 
       // This is what the SPAWNED AGENT (this fake machine, standing in for
@@ -742,6 +853,7 @@ describe("acceptMachineBridgeConnection", () => {
       const { cliSocket, agentConnection } = await connectFakeMachine(machineId, agentApp);
       await waitFor(async () => (await statusOf(machineId)) === "online");
 
+      await bindRelayFixtureSession(machineId, "sess_relay_timeout");
       // Deliberately no `watchSession` call for this id — nobody's watching,
       // which is exactly the scenario acceptance criterion 12 and this
       // task's "never auto-allow" decision are about.

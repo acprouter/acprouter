@@ -1,9 +1,12 @@
 import type { ChildProcessByStdio, ChildProcessWithoutNullStreams } from "node:child_process";
 import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import * as acp from "@agentclientprotocol/sdk";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 /**
  * Proves this task's actual deliverable for real: the BUILT `@acprouter/acp`
@@ -34,6 +37,11 @@ describe("@acprouter/acp shim — real built binary, real subprocess, real relay
   const API_KEY = "ack_fake_test_key";
 
   const spawnedProcesses: { exitCode: number | null; killed: boolean; kill: () => boolean }[] = [];
+  let isolatedHome: string;
+
+  beforeEach(() => {
+    isolatedHome = mkdtempSync(join(tmpdir(), "acprouter-shim-policy-test-"));
+  });
 
   beforeAll(() => {
     const build = spawnSync("pnpm", ["run", "build"], {
@@ -52,6 +60,7 @@ describe("@acprouter/acp shim — real built binary, real subprocess, real relay
     for (const proc of spawnedProcesses.splice(0)) {
       if (proc.exitCode === null && !proc.killed) proc.kill();
     }
+    rmSync(isolatedHome, { recursive: true, force: true });
   });
 
   function startFakeRouter(): Promise<{ url: string; close: () => void }> {
@@ -61,7 +70,14 @@ describe("@acprouter/acp shim — real built binary, real subprocess, real relay
         [fixtureScript],
         {
           stdio: ["ignore", "pipe", "pipe"],
-          env: { ...process.env, FAKE_ROUTER_AGENT_ID: AGENT_ID, FAKE_ROUTER_API_KEY: API_KEY },
+          env: {
+            ...process.env,
+            HOME: isolatedHome,
+            XDG_CONFIG_HOME: isolatedHome,
+            XDG_CACHE_HOME: isolatedHome,
+            FAKE_ROUTER_AGENT_ID: AGENT_ID,
+            FAKE_ROUTER_API_KEY: API_KEY,
+          },
         },
       );
       spawnedProcesses.push(proc);
@@ -87,7 +103,13 @@ describe("@acprouter/acp shim — real built binary, real subprocess, real relay
   function spawnShim(args: string[], env: Record<string, string>): ChildProcessWithoutNullStreams {
     const proc = spawn(process.execPath, [binEntry, ...args], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ...env },
+      env: {
+        ...process.env,
+        ...env,
+        HOME: isolatedHome,
+        XDG_CONFIG_HOME: isolatedHome,
+        XDG_CACHE_HOME: isolatedHome,
+      },
     }) as ChildProcessWithoutNullStreams;
     spawnedProcesses.push(proc);
     proc.stderr.on("data", (chunk: Buffer) => {
@@ -109,6 +131,84 @@ describe("@acprouter/acp shim — real built binary, real subprocess, real relay
       if (proc.exitCode === null && !proc.killed) proc.kill();
     }
   });
+
+  it("forwards both policy methods, metadata, confirmations and actionable rejections through the built stdio shim", async () => {
+    const router = await startFakeRouter();
+    const shimChild = spawnShim(["--agent", AGENT_ID, "--server", router.url], {
+      ACPROUTER_API_KEY: API_KEY,
+    });
+    const updates: acp.SessionNotification[] = [];
+    const client = acp
+      .client({ name: "policy-editor" })
+      .onNotification(acp.methods.client.session.update, (ctx) => {
+        updates.push(ctx.params);
+      })
+      .connect(streamFromShimChild(shimChild));
+    try {
+      await client.agent.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      const { sessionId } = await client.agent.request(acp.methods.agent.session.new, {
+        cwd: "/",
+        mcpServers: [],
+      });
+      const config = {
+        sessionId,
+        configId: "permission_mode",
+        value: "full",
+        _meta: { editor: "policy-editor" },
+      };
+      const changed = await client.agent.request(acp.methods.agent.session.setConfigOption, config);
+      expect(changed._meta?.receivedParams).toEqual(config);
+      expect(changed.configOptions[0]).toMatchObject({
+        id: "permission_mode",
+        currentValue: "full",
+      });
+      const mode = { sessionId, modeId: "full", _meta: { editor: "policy-editor" } };
+      expect(
+        (await client.agent.request(acp.methods.agent.session.setMode, mode))._meta?.receivedParams,
+      ).toEqual(mode);
+      const restored = await client.agent.request(acp.methods.agent.session.load, {
+        sessionId,
+        cwd: "/",
+        mcpServers: [],
+      });
+      expect(restored.configOptions?.[0]).toMatchObject({ currentValue: "full" });
+      expect(restored.modes?.currentModeId).toBe("full");
+      const rejected = {
+        ...config,
+        value: "default",
+        _meta: { reject: true, requestId: "rejected-choice" },
+      };
+      await expect(
+        client.agent.request(acp.methods.agent.session.setConfigOption, rejected),
+      ).rejects.toMatchObject({
+        code: -32000,
+        message: "Policy locked",
+        data: { receivedParams: rejected },
+      });
+      await expect(
+        client.agent.request(acp.methods.agent.session.setMode, {
+          sessionId: "foreign-session",
+          modeId: "full",
+        }),
+      ).rejects.toMatchObject({ code: -32602, message: "unsupported session or policy" });
+      await expect(
+        client.agent.request(acp.methods.agent.session.setMode, {
+          sessionId,
+          modeId: "stale-mode",
+        }),
+      ).rejects.toMatchObject({ code: -32602 });
+      await expect
+        .poll(() => updates.map((update) => update.update.sessionUpdate))
+        .toEqual(["config_option_update", "current_mode_update"]);
+    } finally {
+      client.close();
+      shimChild.kill();
+      router.close();
+    }
+  }, 20_000);
 
   it("relays initialize -> session/new -> session/prompt end to end, including a real permission round trip, credential via ACPROUTER_API_KEY env (the path Zed's config should use)", async () => {
     const router = await startFakeRouter();

@@ -103,6 +103,32 @@ export function createAgentSessionPort(deps: AgentSessionPortDeps): AcpSessionPo
   const translate = (event: AgentSessionStreamEventVO, opts: { scrollback?: boolean } = {}) =>
     translateEvent(event, outstandingPermissionRef, opts);
 
+  const boundedHistory = async (sessionId: string): Promise<AgentSessionStreamEventVO[]> => {
+    // Older embedded hosts do not expose historyPage yet. Their history route is
+    // capped and explicitly rejects oversized recovery caches.
+    if (typeof orpc.agents.sessions.historyPage !== "function")
+      return orpc.agents.sessions.history({ sessionId });
+    const result: AgentSessionStreamEventVO[] = [];
+    let cursor: string | undefined;
+    let total = 0;
+    for (let pageIndex = 0; pageIndex < 32; pageIndex++) {
+      const page = await orpc.agents.sessions.historyPage({ sessionId, cursor, limit: 256 });
+      total += JSON.stringify(page).length;
+      if (total > 4 * 1024 * 1024)
+        throw new Error(
+          "Recovery history exceeds the bounded admin view. Use the history page API.",
+        );
+      if (pageIndex === 0 && page.coverage === "gap")
+        result.push({
+          type: "note",
+          text: "Router recovery history has a retained-prefix gap. Buda owns the complete product transcript.",
+        });
+      result.push(...page.events);
+      if (!page.nextCursor) return result;
+      cursor = page.nextCursor;
+    }
+    throw new Error("Recovery history exceeded the admin page budget.");
+  };
   return {
     start: async () => {
       // Decision 3: adoption short-circuits the real `sessions.start` call
@@ -124,10 +150,8 @@ export function createAgentSessionPort(deps: AgentSessionPortDeps): AcpSessionPo
     history: async (sessionId) => {
       const previousId = getPreviousSessionId();
       const [scrollback, own] = await Promise.all([
-        previousId && previousId !== sessionId
-          ? orpc.agents.sessions.history({ sessionId: previousId })
-          : Promise.resolve([]),
-        orpc.agents.sessions.history({ sessionId }),
+        previousId && previousId !== sessionId ? boundedHistory(previousId) : Promise.resolve([]),
+        boundedHistory(sessionId),
       ]);
       return [
         ...scrollback.map((event) => translate(event, { scrollback: true })),

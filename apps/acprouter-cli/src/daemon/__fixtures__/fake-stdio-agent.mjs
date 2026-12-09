@@ -16,6 +16,29 @@ const statePath = join(process.cwd(), ".fake-stdio-session.json");
 const eventsPath = join(process.cwd(), ".fake-stdio-events.jsonl");
 const sessionId = "sess_fake_stdio_1";
 let turns = 0;
+let policy = "default";
+let mode = "default";
+const policies = process.argv.includes("--policies");
+function save() {
+  writeFileSync(statePath, JSON.stringify({ sessionId, turns, policy, mode }));
+}
+function configOptions() {
+  return policies
+    ? [
+        {
+          id: "permission_mode",
+          name: "Permission mode",
+          category: "mode",
+          type: "select",
+          currentValue: policy,
+          options: [
+            { value: "default", name: "Default" },
+            { value: "full", name: "Full access" },
+          ],
+        },
+      ]
+    : [];
+}
 function record(method, params) {
   appendFileSync(eventsPath, `${JSON.stringify({ method, params, pid: process.pid })}\n`);
 }
@@ -23,8 +46,14 @@ record("spawn");
 
 function sessionResponse(params) {
   return {
-    modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] },
-    configOptions: [],
+    modes: {
+      currentModeId: mode,
+      availableModes: [
+        { id: "default", name: "Default" },
+        ...(policies ? [{ id: "full", name: "Full access" }] : []),
+      ],
+    },
+    configOptions: configOptions(),
     _meta: {
       receivedCwd: params.cwd,
       receivedAdditionalDirectories: params.additionalDirectories,
@@ -41,11 +70,24 @@ function send(message) {
 let nextRequestId = 9000;
 const pending = new Map();
 
-function requestClient(method, params) {
+function requestClient(method, params, cancelOnFile) {
   return new Promise((resolve) => {
     const id = nextRequestId++;
-    pending.set(id, resolve);
+    let cancellationTimer;
+    pending.set(id, (response) => {
+      clearInterval(cancellationTimer);
+      resolve(response);
+    });
     send({ jsonrpc: "2.0", id, method, params });
+    if (cancelOnFile) {
+      cancellationTimer = setInterval(() => {
+        if (!existsSync(join(process.cwd(), cancelOnFile))) return;
+        clearInterval(cancellationTimer);
+        notifyClient("$/cancel_request", { requestId: id });
+        record("native-request-cancelled", { requestId: id, method });
+      }, 10);
+      cancellationTimer.unref?.();
+    }
   });
 }
 
@@ -93,7 +135,7 @@ rl.on("line", async (line) => {
   if (message.method === "session/new") {
     record(message.method, message.params);
     turns = 0;
-    writeFileSync(statePath, JSON.stringify({ sessionId, turns }));
+    save();
     // Echoes back exactly what THIS process received in the request, so the
     // test can assert what `bridge-agent.ts` actually forwarded — not what
     // it claims to forward — for the two other Router-controlled,
@@ -116,8 +158,86 @@ rl.on("line", async (line) => {
       send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "unknown session" } });
       return;
     }
-    turns = JSON.parse(readFileSync(statePath, "utf8")).turns;
-    send({ jsonrpc: "2.0", id: message.id, result: sessionResponse(message.params) });
+    const saved = JSON.parse(readFileSync(statePath, "utf8"));
+    turns = saved.turns;
+    policy = saved.policy ?? "default";
+    mode = saved.mode ?? "default";
+    const response = sessionResponse(message.params);
+    if (process.argv.includes("--load-notify-default")) {
+      mode = "default";
+      policy = "default";
+      save();
+      notifyClient("session/update", {
+        sessionId,
+        update: { sessionUpdate: "current_mode_update", currentModeId: mode },
+      });
+      notifyClient("session/update", {
+        sessionId,
+        update: { sessionUpdate: "config_option_update", configOptions: configOptions() },
+      });
+    }
+    send({ jsonrpc: "2.0", id: message.id, result: response });
+    return;
+  }
+
+  if (message.method === "session/set_config_option" || message.method === "session/set_mode") {
+    record(message.method, message.params);
+    const value =
+      message.method === "session/set_mode" ? message.params.modeId : message.params.value;
+    if (
+      !policies ||
+      message.params.sessionId !== sessionId ||
+      !["default", "full"].includes(value) ||
+      (message.method === "session/set_config_option" &&
+        message.params.configId !== "permission_mode")
+    ) {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: { code: -32602, message: "unsupported policy" },
+      });
+      return;
+    }
+    if (process.argv.includes("--reject-policy")) {
+      send({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "Policy locked" } });
+      return;
+    }
+    if (process.argv.includes("--hold-config")) {
+      await new Promise((resolve) => {
+        const timer = setInterval(() => {
+          if (!existsSync(join(process.cwd(), ".fake-config-release"))) return;
+          clearInterval(timer);
+          resolve();
+        }, 10);
+      });
+    }
+    if (message.method === "session/set_mode") {
+      mode = process.argv.includes("--mode-notify-default") ? "default" : value;
+      if (process.argv.includes("--mode-notify-default")) {
+        notifyClient("session/update", {
+          sessionId,
+          update: { sessionUpdate: "current_mode_update", currentModeId: mode },
+        });
+      }
+      save();
+      send({ jsonrpc: "2.0", id: message.id, result: {} });
+    } else {
+      policy = value;
+      const confirmed = configOptions();
+      if (process.argv.includes("--config-notify-default")) {
+        policy = "default";
+        notifyClient("session/update", {
+          sessionId,
+          update: { sessionUpdate: "config_option_update", configOptions: configOptions() },
+        });
+      }
+      save();
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: { configOptions: confirmed, _meta: { receivedParams: message.params } },
+      });
+    }
     return;
   }
 
@@ -125,7 +245,58 @@ rl.on("line", async (line) => {
     record(message.method, message.params);
     const { sessionId } = message.params;
     turns += 1;
-    writeFileSync(statePath, JSON.stringify({ sessionId, turns }));
+    save();
+    const cancellationPrompt = message.params.prompt.find((content) =>
+      ["cancel-parallel-forms", "cancel-parallel-permissions"].includes(content.text),
+    );
+    if (cancellationPrompt) {
+      const isForm = cancellationPrompt.text === "cancel-parallel-forms";
+      const replies = await Promise.all(
+        ["first", "sibling"].map((name) =>
+          requestClient(
+            isForm ? "elicitation/create" : "session/request_permission",
+            isForm
+              ? {
+                  sessionId,
+                  mode: "form",
+                  message: `Question ${name}`,
+                  requestedSchema: {
+                    type: "object",
+                    properties: { answer: { type: "string" } },
+                    required: ["answer"],
+                  },
+                  _meta: { original: name },
+                }
+              : {
+                  sessionId,
+                  toolCall: { toolCallId: name, title: name, status: "pending" },
+                  options: [{ optionId: `allow-${name}`, name: "Allow once", kind: "allow_once" }],
+                  _meta: { original: name },
+                },
+            name === "first" ? ".fake-cancel-first-request" : undefined,
+          ),
+        ),
+      );
+      record("native-parallel-cancellation-responses", { replies });
+    }
+    if (message.params.prompt.some((content) => content.text === "form-questions")) {
+      const replies = await Promise.all(
+        ["first", "second"].map((field) =>
+          requestClient("elicitation/create", {
+            sessionId,
+            mode: "form",
+            message: `Fill ${field}`,
+            requestedSchema: {
+              type: "object",
+              properties: { answer: { type: "string", title: field } },
+              required: ["answer"],
+            },
+            _meta: { original: field },
+          }),
+        ),
+      );
+      record("elicitation-responses", { replies });
+    }
     if (message.params.prompt.some((content) => content.text === "wait-for-reconnect")) {
       await new Promise((resolve) => {
         const timer = setInterval(() => {
