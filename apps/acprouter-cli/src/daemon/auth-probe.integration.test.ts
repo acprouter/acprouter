@@ -80,6 +80,29 @@ describe("probeAgentAuth", () => {
     expect(readFileSync(stateFile, "utf8")).toBe("env-was-passed\n");
   });
 
+  it("runs terminal login through a command shim", async () => {
+    const { stateFile, methodsFile } = setup([
+      { id: "term1", name: "Terminal Login", type: "terminal", args: ["--login"] },
+    ]);
+    const shim = join(dir, process.platform === "win32" ? "login.cmd" : "login");
+    writeFileSync(
+      shim,
+      process.platform === "win32"
+        ? `@"${process.execPath}" "${FIXTURE_PATH}" %*\r\n`
+        : `#!/bin/sh\nexec "${process.execPath}" "${FIXTURE_PATH}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    const result = await probeAgentAuth({
+      registrySlug: FAKE_SLUG,
+      dir,
+      resolveDistribution: () => ({
+        command: shim,
+        args: [`--state-file=${stateFile}`, `--methods-file=${methodsFile}`],
+      }),
+    });
+    expect(result).toEqual({ state: "ok" });
+  });
+
   it("terminal auth that doesn't complete (still not authenticated after relaunch) is reported as sign_in_needed, not ok or a crash", async () => {
     const { stateFile, methodsFile } = setup([
       { id: "term1", name: "Terminal Login", type: "terminal", args: ["--login", "--login-fail"] },

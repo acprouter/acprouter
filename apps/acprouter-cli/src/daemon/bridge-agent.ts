@@ -151,8 +151,8 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
     return slug;
   }
 
-  function closeSession(session: Pick<BridgeSession, "child" | "inner">): void {
-    terminateAgent(session.child, log);
+  async function closeSession(session: Pick<BridgeSession, "child" | "inner">): Promise<void> {
+    await terminateAgent(session.child, log);
     session.inner.close(new Error("bridge session closed"));
   }
 
@@ -231,23 +231,23 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
     });
     ownedInner = spawned.inner;
     if (disposed) {
-      closeSession(spawned);
+      await closeSession(spawned);
       throw acp.RequestError.internalError(null, "bridge is shutting down");
     }
     return { ...spawned, initialState };
   }
 
-  function rememberSession(
+  async function rememberSession(
     sessionId: acp.SessionId,
     spawned: SpawnedBridgeAgent,
     response: acp.LoadSessionResponse,
-  ): BridgeSession {
+  ): Promise<BridgeSession> {
     if (disposed || spawned.inner.signal.aborted || spawned.child.exitCode !== null) {
-      closeSession(spawned);
+      await closeSession(spawned);
       throw acp.RequestError.internalError(null, "spawned agent session is no longer available");
     }
     if (sessions.has(sessionId)) {
-      closeSession(spawned);
+      await closeSession(spawned);
       throw acp.RequestError.invalidParams({ sessionId }, "bridge session already exists");
     }
     const session: BridgeSession = {
@@ -288,9 +288,9 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
     });
     spawned.inner.closed
       .catch(() => undefined)
-      .finally(() => {
+      .finally(async () => {
         forget();
-        closeSession(session);
+        await closeSession(session);
       });
     return session;
   }
@@ -312,9 +312,9 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
         mcpServers: [],
       });
       await Promise.all(pendingUpdates.get(params.sessionId) ?? []);
-      return rememberSession(params.sessionId, spawned, response);
+      return await rememberSession(params.sessionId, spawned, response);
     } catch (error) {
-      closeSession(spawned);
+      await closeSession(spawned);
       throw error;
     }
   }
@@ -398,7 +398,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
           mcpServers: [],
         });
       } catch (error) {
-        closeSession({ child, inner });
+        await closeSession({ child, inner });
         if (error instanceof acp.RequestError) throw error;
         throw acp.RequestError.internalError(
           { registrySlug },
@@ -407,7 +407,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       }
 
       const { sessionId, ...response } = newSession;
-      const session = rememberSession(sessionId, spawned, response);
+      const session = await rememberSession(sessionId, spawned, response);
 
       // Forwarded in full, not just `{ sessionId }` — `modes`/`configOptions`/
       // `_meta` are the spawned agent's real negotiated capabilities (spec
@@ -432,7 +432,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       let session = sessions.get(sessionId);
       if (session && (session.inner.signal.aborted || session.child.exitCode !== null)) {
         sessions.delete(sessionId);
-        closeSession(session);
+        await closeSession(session);
         session = undefined;
       }
       if (session) {
