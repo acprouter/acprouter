@@ -1,7 +1,10 @@
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+/// <reference path="../cross-spawn.d.ts" />
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import * as acp from "@agentclientprotocol/sdk";
+import spawn from "cross-spawn";
 import { resolveAgentDistribution, type SpawnSpec } from "./agent-distribution";
 import { streamFromChildProcess } from "./subprocess-stream";
+import { terminateAgent } from "./terminate-agent";
 
 export interface SpawnAndInitializeOptions {
   /** The pinned-registry slug to resolve and spawn (spec §8.2 — registry-only spawning). */
@@ -96,7 +99,7 @@ export async function spawnAndInitializeAgent(
     });
     return { registrySlug: options.registrySlug, spawnSpec, child, inner, initializeResult };
   } catch (error) {
-    child.kill();
+    terminateAgent(child, log);
     inner.close(error instanceof Error ? error : new Error(String(error)));
     if (error instanceof acp.RequestError) throw error;
     throw acp.RequestError.internalError(
@@ -108,6 +111,6 @@ export async function spawnAndInitializeAgent(
 
 /** Kills the spawned process and closes its connection — safe to call even if both are already gone. */
 export async function closeSpawnedAgent(spawned: SpawnedAgent): Promise<void> {
+  terminateAgent(spawned.child);
   spawned.inner.close(new Error("done with this agent process"));
-  if (spawned.child.exitCode === null && !spawned.child.killed) spawned.child.kill();
 }

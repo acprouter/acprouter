@@ -5,6 +5,7 @@ import type { AuthStatus } from "../config";
 import { detectAgent } from "../detect";
 import { resolveAgentDistribution, type SpawnSpec } from "./agent-distribution";
 import { type SpawnedAgent, spawnAndInitializeAgent } from "./agent-spawn";
+import { terminateAgent } from "./terminate-agent";
 
 /**
  * One live `session/new` → spawned-process turn (spec §5.4: "one agent
@@ -151,8 +152,8 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
   }
 
   function closeSession(session: Pick<BridgeSession, "child" | "inner">): void {
+    terminateAgent(session.child, log);
     session.inner.close(new Error("bridge session closed"));
-    if (session.child.exitCode === null && !session.child.killed) session.child.kill();
   }
 
   async function spawnSession(registrySlug: string): Promise<SpawnedBridgeAgent> {

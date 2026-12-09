@@ -1,7 +1,31 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { detectAgent, detectAllKnownAgents, KNOWN_AGENT_SLUGS } from "./detect";
 
 describe("detectAgent", () => {
+  it("detects a command on PATH, including a Windows npm command shim", () => {
+    const dir = mkdtempSync(join(tmpdir(), "acprouter-detect-"));
+    const originalPath = process.env.PATH;
+    try {
+      const windows = process.platform === "win32";
+      writeFileSync(
+        join(dir, windows ? "codex.cmd" : "codex"),
+        windows ? "@echo codex-test-1\r\n" : "#!/bin/sh\necho codex-test-1\n",
+        { mode: 0o755 },
+      );
+      process.env.PATH = `${dir}${delimiter}${originalPath ?? ""}`;
+      expect(detectAgent("codex-acp")).toMatchObject({
+        installed: true,
+        version: "codex-test-1",
+        reason: null,
+      });
+    } finally {
+      process.env.PATH = originalPath;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it("reports a specific reason for an unknown slug, not a crash", () => {
     const result = detectAgent("some-agent-nobody-registered");
     expect(result).toEqual({
