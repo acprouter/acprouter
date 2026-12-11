@@ -1,5 +1,4 @@
-/// <reference path="./cross-spawn.d.ts" />
-import spawn from "cross-spawn";
+import { spawnSync } from "node:child_process";
 
 export interface DetectionResult {
   slug: string;
@@ -42,7 +41,7 @@ export function detectAgent(slug: string): DetectionResult {
     };
   }
 
-  const result = spawn.sync(detector.binary, detector.versionArgs, {
+  const result = spawnSync(detector.binary, detector.versionArgs, {
     encoding: "utf8",
     timeout: 5000,
   });

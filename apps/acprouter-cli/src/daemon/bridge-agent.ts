@@ -5,7 +5,6 @@ import type { AuthStatus } from "../config";
 import { detectAgent } from "../detect";
 import { resolveAgentDistribution, type SpawnSpec } from "./agent-distribution";
 import { type SpawnedAgent, spawnAndInitializeAgent } from "./agent-spawn";
-import { terminateAgent } from "./terminate-agent";
 
 /**
  * One live `session/new` → spawned-process turn (spec §5.4: "one agent
@@ -151,9 +150,9 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
     return slug;
   }
 
-  async function closeSession(session: Pick<BridgeSession, "child" | "inner">): Promise<void> {
-    await terminateAgent(session.child, log);
+  function closeSession(session: Pick<BridgeSession, "child" | "inner">): void {
     session.inner.close(new Error("bridge session closed"));
+    if (session.child.exitCode === null && !session.child.killed) session.child.kill();
   }
 
   async function spawnSession(registrySlug: string): Promise<SpawnedBridgeAgent> {
@@ -231,23 +230,23 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
     });
     ownedInner = spawned.inner;
     if (disposed) {
-      await closeSession(spawned);
+      closeSession(spawned);
       throw acp.RequestError.internalError(null, "bridge is shutting down");
     }
     return { ...spawned, initialState };
   }
 
-  async function rememberSession(
+  function rememberSession(
     sessionId: acp.SessionId,
     spawned: SpawnedBridgeAgent,
     response: acp.LoadSessionResponse,
-  ): Promise<BridgeSession> {
+  ): BridgeSession {
     if (disposed || spawned.inner.signal.aborted || spawned.child.exitCode !== null) {
-      await closeSession(spawned);
+      closeSession(spawned);
       throw acp.RequestError.internalError(null, "spawned agent session is no longer available");
     }
     if (sessions.has(sessionId)) {
-      await closeSession(spawned);
+      closeSession(spawned);
       throw acp.RequestError.invalidParams({ sessionId }, "bridge session already exists");
     }
     const session: BridgeSession = {
@@ -288,9 +287,9 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
     });
     spawned.inner.closed
       .catch(() => undefined)
-      .finally(async () => {
+      .finally(() => {
         forget();
-        await closeSession(session);
+        closeSession(session);
       });
     return session;
   }
@@ -312,9 +311,9 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
         mcpServers: [],
       });
       await Promise.all(pendingUpdates.get(params.sessionId) ?? []);
-      return await rememberSession(params.sessionId, spawned, response);
+      return rememberSession(params.sessionId, spawned, response);
     } catch (error) {
-      await closeSession(spawned);
+      closeSession(spawned);
       throw error;
     }
   }
@@ -398,7 +397,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
           mcpServers: [],
         });
       } catch (error) {
-        await closeSession({ child, inner });
+        closeSession({ child, inner });
         if (error instanceof acp.RequestError) throw error;
         throw acp.RequestError.internalError(
           { registrySlug },
@@ -407,7 +406,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       }
 
       const { sessionId, ...response } = newSession;
-      const session = await rememberSession(sessionId, spawned, response);
+      const session = rememberSession(sessionId, spawned, response);
 
       // Forwarded in full, not just `{ sessionId }` — `modes`/`configOptions`/
       // `_meta` are the spawned agent's real negotiated capabilities (spec
@@ -432,7 +431,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       let session = sessions.get(sessionId);
       if (session && (session.inner.signal.aborted || session.child.exitCode !== null)) {
         sessions.delete(sessionId);
-        await closeSession(session);
+        closeSession(session);
         session = undefined;
       }
       if (session) {
