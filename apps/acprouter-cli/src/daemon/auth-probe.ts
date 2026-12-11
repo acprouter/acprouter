@@ -1,7 +1,5 @@
-/// <reference path="../cross-spawn.d.ts" />
-
+import { spawn } from "node:child_process";
 import * as acp from "@agentclientprotocol/sdk";
-import spawn from "cross-spawn";
 import type { AuthStatus } from "../config";
 import { resolveAgentDistribution, type SpawnSpec } from "./agent-distribution";
 import { closeSpawnedAgent, type SpawnedAgent, spawnAndInitializeAgent } from "./agent-spawn";
