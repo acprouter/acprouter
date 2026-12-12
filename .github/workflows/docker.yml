@@ -1,7 +1,7 @@
 # Builds the ACP Router image from apps/acprouter/Dockerfile and pushes
 # multi-arch (amd64 + arm64) to GHCR, on GitHub's official ubuntu-latest
 # runner. GHCR uses the built-in GITHUB_TOKEN. After publishing, it can dispatch
-# a downstream deploy workflow (deploy-bika `workflow_dispatch`).
+# a downstream deploy workflow.
 #
 # The deploy dispatch is authenticated by a short-lived GitHub App installation
 # token, never a long-lived PAT: GITHUB_TOKEN is scoped to this repository, so it
@@ -11,7 +11,8 @@
 # Repository configuration for the dispatch:
 #   variable DISPATCH_APP_CLIENT_ID    App's Client ID (not secret)
 #   secret   DISPATCH_APP_PRIVATE_KEY  App's private key (.pem)
-#   secret   DEPLOY_REPOSITORY         Target `owner/name` (e.g. vikadata/ops-manager)
+#   secret   DEPLOY_REPOSITORY         Target `owner/name` of the deploy repo
+#   variable DEPLOY_WORKFLOW           Deploy workflow file name, e.g. deploy.yml
 # The App needs Repository permissions -> Actions: Read and write (nothing else)
 # and must be installed on the deploy repository only ("Only select repositories").
 # If the target or the App credentials are unset (e.g. in a fork), the dispatch is
@@ -127,10 +128,16 @@ jobs:
         env:
           CLIENT_ID: ${{ vars.DISPATCH_APP_CLIENT_ID }}
           PRIVATE_KEY: ${{ secrets.DISPATCH_APP_PRIVATE_KEY }}
+          WORKFLOW: ${{ vars.DEPLOY_WORKFLOW }}
         run: |
           set -euo pipefail
           if [ -z "${DEPLOY_REPOSITORY:-}" ]; then
             echo "::notice::DEPLOY_REPOSITORY is not configured; skipping deploy dispatch."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${WORKFLOW:-}" ]; then
+            echo "::notice::DEPLOY_WORKFLOW is not configured; skipping deploy dispatch."
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -147,6 +154,7 @@ jobs:
           echo "enabled=true" >> "$GITHUB_OUTPUT"
           echo "owner=${DEPLOY_REPOSITORY%%/*}" >> "$GITHUB_OUTPUT"
           echo "name=${DEPLOY_REPOSITORY##*/}" >> "$GITHUB_OUTPUT"
+          echo "workflow=${WORKFLOW}" >> "$GITHUB_OUTPUT"
 
       # A GitHub App installation token instead of a long-lived PAT: scoped to one
       # repository and one permission (Actions: write, which workflow_dispatch needs),
@@ -167,16 +175,19 @@ jobs:
         shell: bash
         env:
           DEPLOY_TOKEN: ${{ steps.deploy-token.outputs.token }}
+          DEPLOY_WORKFLOW: ${{ steps.deploy-config.outputs.workflow }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          echo "Dispatching deploy-bika for acprouter @ ${VERSION}"
+          echo "Dispatching deploy for acprouter @ ${VERSION}"
           PAYLOAD=$(jq -nc \
             --arg semver "${VERSION}" \
             --arg image "ghcr.io/${{ github.repository_owner }}/acprouter:${VERSION}" \
             --arg arch "$(uname -m)" \
-            '{ref:"development",inputs:{SEMVER_FULL:$semver,edition:"acprouter",app:"acprouter",containerName:"acprouter",image:$image,arch:$arch}}')
-          curl --fail-with-body -sS -X POST "https://api.github.com/repos/${DEPLOY_REPOSITORY}/actions/workflows/deploy-bika.yaml/dispatches" \
+            '{inputs:{SEMVER_FULL:$semver,edition:"acprouter",app:"acprouter",containerName:"acprouter",image:$image,arch:$arch}}')
+          # No `ref`: the deploy workflow runs from its own repository's default
+          # branch, which is what the release pipeline expects.
+          curl --fail-with-body -sS -X POST "https://api.github.com/repos/${DEPLOY_REPOSITORY}/actions/workflows/${DEPLOY_WORKFLOW}/dispatches" \
             -H "Authorization: Bearer ${DEPLOY_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             -H "X-GitHub-Api-Version: 2026-03-10" \
