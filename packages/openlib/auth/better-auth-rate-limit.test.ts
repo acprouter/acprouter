@@ -38,6 +38,21 @@ describe("getBetterAuthRateLimitConfig", () => {
     expect(config.customRules["/sign-up/email"]).toEqual({ window: 300, max: 5 });
     expect(config.customRules["/request-password-reset"]).toEqual({ window: 300, max: 3 });
     expect(config.customRules["/send-verification-email"]).toEqual({ window: 60, max: 1 });
+    expect(config.customRules["/change-email"]).toBeUndefined();
+    expect(
+      getBetterAuthRateLimitConfig({ appName: "busabase-cloud", env: {}, changeEmail: true })
+        .customRules["/change-email"],
+    ).toEqual({ window: 3600, max: 10 });
+    expect(
+      getBetterAuthRateLimitConfig({
+        appName: "busabase-cloud",
+        changeEmail: true,
+        env: {
+          BETTER_AUTH_RATE_LIMIT_CHANGE_EMAIL_WINDOW_SECONDS: "120",
+          BETTER_AUTH_RATE_LIMIT_CHANGE_EMAIL_MAX: "4",
+        },
+      }).customRules["/change-email"],
+    ).toEqual({ window: 120, max: 4 });
   });
 });
 

@@ -44,6 +44,7 @@ export {
   parseBridgeInitializeMeta,
   parseBridgeSessionMeta,
 } from "./types/bridge-meta";
+export * from "./types/channel-files";
 export {
   type ActivateEnrollmentCompletionInput,
   ActivateEnrollmentCompletionInputSchema,

@@ -86,13 +86,14 @@ export async function performAcpInitializeHandshake(
   connection: acp.ClientConnection,
   socket: WebSocket,
   endpoint: string,
+  clientCapabilities: acp.ClientCapabilities = {},
 ): Promise<acp.InitializeResponse> {
   const timeoutController = new AbortController();
   const timeout = setTimeout(() => timeoutController.abort(), ACP_INITIALIZE_TIMEOUT_MS);
   try {
     return await connection.agent.request(
       acp.methods.agent.initialize,
-      { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} },
+      { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities },
       { cancellationSignal: timeoutController.signal },
     );
   } catch (error) {

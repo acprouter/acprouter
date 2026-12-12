@@ -5,7 +5,7 @@ import { defineConfig } from "tsdown";
 // they cannot be external for the published npm CLI — bundle them straight
 // into dist instead.
 export default defineConfig({
-  entry: { cli: "src/cli.ts" },
+  entry: { cli: "src/cli.ts", "codex-app-server-proxy": "src/daemon/codex-app-server-proxy.ts" },
   format: ["esm"],
   target: "node20",
   platform: "node",

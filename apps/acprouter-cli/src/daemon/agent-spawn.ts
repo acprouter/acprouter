@@ -1,5 +1,8 @@
 /// <reference path="../cross-spawn.d.ts" />
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import * as acp from "@agentclientprotocol/sdk";
 import spawn from "cross-spawn";
 import { resolveAgentDistribution, type SpawnSpec } from "./agent-distribution";
@@ -61,14 +64,32 @@ export async function spawnAndInitializeAgent(
   if (!spawnSpec) {
     throw acp.RequestError.invalidParams(
       { registrySlug: options.registrySlug },
-      `"${options.registrySlug}" is not in this machine's pinned ACP registry, or has no npx distribution`,
+      `"${options.registrySlug}" is not in this machine's pinned ACP registry, or has no supported distribution`,
     );
   }
 
   log(`spawning ${spawnSpec.command} ${spawnSpec.args.join(" ")} (cwd=${options.dir})`);
+  const sourceDirectory = path.dirname(fileURLToPath(import.meta.url));
+  const packageRoot = existsSync(path.join(sourceDirectory, "../package.json"))
+    ? path.resolve(sourceDirectory, "..")
+    : path.resolve(sourceDirectory, "../..");
+  const nativeEnv =
+    options.registrySlug === "codex-acp"
+      ? {
+          ...process.env,
+          ACPROUTER_CODEX_REAL_PATH: process.env.CODEX_PATH ?? "",
+          ACPROUTER_CODEX_PROXY_NODE: process.execPath,
+          CODEX_PATH: path.join(
+            packageRoot,
+            "bin",
+            process.platform === "win32" ? "codex-app-server.cmd" : "codex-app-server.mjs",
+          ),
+        }
+      : undefined;
   const child = spawn(spawnSpec.command, spawnSpec.args, {
     cwd: options.dir,
     stdio: ["pipe", "pipe", "pipe"],
+    ...(nativeEnv ? { env: nativeEnv } : {}),
   }) as ChildProcessWithoutNullStreams;
   child.stderr.on("data", (chunk: Buffer) => {
     log(`[${options.registrySlug} stderr] ${chunk.toString("utf8").trimEnd()}`);

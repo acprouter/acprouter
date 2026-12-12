@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ChannelFilesCapabilitySchema } from "./channel-files";
 
 /**
  * Wire shape a machine attaches as `_meta` on its ACP `initialize` RESPONSE
@@ -61,6 +62,8 @@ export function parseBridgeInitializeMeta(meta: unknown): BridgeInitializeMeta |
  * send-everything, i.e. exactly the behaviour that CLI had all along.
  */
 export const BridgeSessionMetaSchema = z.object({
+  /** The CLI's bounded host file transfer; absent on unsupported hosts and old CLI builds. */
+  channelFiles: ChannelFilesCapabilitySchema.optional(),
   /** Verbatim `agentCapabilities.promptCapabilities` from the SPAWNED agent's own `initialize`. */
   promptCapabilities: z
     .object({

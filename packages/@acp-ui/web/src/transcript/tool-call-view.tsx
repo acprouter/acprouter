@@ -35,16 +35,45 @@ const kindLabels: Record<NonNullable<AcpToolCallBlock["toolKind"]>, string> = {
   switch_mode: "Mode",
   other: "Tool",
 };
+export interface AcpToolDetailLabels {
+  kinds?: Partial<Record<NonNullable<AcpToolCallBlock["toolKind"]>, string>>;
+  command: string;
+  path: string;
+  query: string;
+  pattern: string;
+  url: string;
+  input: string;
+  output: string;
+  error: string;
+  raw: string;
+  title: string;
+  content: string;
+  structuredResult: string;
+}
+const defaultDetailLabels: AcpToolDetailLabels = {
+  command: "Command",
+  path: "Path",
+  query: "Query",
+  pattern: "Pattern",
+  url: "URL",
+  input: "Input",
+  output: "Output",
+  error: "Error",
+  raw: "Raw",
+  title: "Title",
+  content: "Content",
+  structuredResult: "Structured result — expand Raw to inspect.",
+};
 const previewLength = 240;
 const inputFields = [
-  ["command", "Command"],
-  ["cmd", "Command"],
-  ["script", "Command"],
-  ["file_path", "Path"],
-  ["path", "Path"],
-  ["query", "Query"],
-  ["pattern", "Pattern"],
-  ["url", "URL"],
+  ["command", "command"],
+  ["cmd", "command"],
+  ["script", "command"],
+  ["file_path", "path"],
+  ["path", "path"],
+  ["query", "query"],
+  ["pattern", "pattern"],
+  ["url", "url"],
 ] as const;
 const surfaceClass =
   "max-h-68 overflow-auto whitespace-pre-wrap break-words rounded-md border-0 bg-muted/40 px-3 py-2 font-mono text-xs leading-relaxed shadow-none";
@@ -72,6 +101,7 @@ export function AcpToolCallView({
   outcomeLabels,
   resolveResource,
   resourceLabels,
+  detailLabels,
 }: AcpToolCallViewProps) {
   const [open, setOpen] = useState(false);
   const state = kuiToolState(block.status);
@@ -93,7 +123,10 @@ export function AcpToolCallView({
             : block.status === "failed"
               ? XCircleIcon
               : CircleIcon;
-  const kindLabel = block.name ? preview(block.name) : kindLabels[block.toolKind ?? "other"];
+  const kind = block.toolKind ?? "other";
+  const kindLabel = block.name
+    ? preview(block.name)
+    : (detailLabels?.kinds?.[kind] ?? kindLabels[kind]);
   const summary = toolSummary(block);
   return (
     <Collapsible
@@ -152,6 +185,7 @@ export function AcpToolCallView({
             block={block}
             resolveResource={resolveResource}
             resourceLabels={resourceLabels}
+            detailLabels={detailLabels}
           />
         </CollapsibleContent>
       )}
@@ -159,13 +193,19 @@ export function AcpToolCallView({
   );
 }
 
-function ToolDetails({ block, resolveResource, resourceLabels }: AcpToolCallViewProps) {
+function ToolDetails({
+  block,
+  resolveResource,
+  resourceLabels,
+  detailLabels,
+}: AcpToolCallViewProps) {
+  const labels = { ...defaultDetailLabels, ...detailLabels };
   const [rawOpen, setRawOpen] = useState(false);
   const hasContent = Boolean(block.content?.length);
   const hasInput = block.rawInput !== undefined;
   const hasOutput = block.rawOutput !== undefined;
   const isError = block.status === "failed";
-  const input = inputDetail(block.rawInput, block.toolKind === "execute");
+  const input = inputDetail(block.rawInput, block.toolKind === "execute", labels);
   const output = outputText(block.rawOutput);
   return (
     <>
@@ -186,7 +226,7 @@ function ToolDetails({ block, resolveResource, resourceLabels }: AcpToolCallView
       {(hasContent || hasOutput) && (
         <section data-testid="acp-tool-output" className="min-w-0 space-y-1">
           <h4 className="font-medium text-[10px] text-muted-foreground uppercase tracking-wide">
-            {isError ? "Error" : "Output"}
+            {isError ? labels.error : labels.output}
           </h4>
           {hasContent ? (
             <div className="min-w-0 space-y-2">
@@ -205,9 +245,7 @@ function ToolDetails({ block, resolveResource, resourceLabels }: AcpToolCallView
               {output === "" ? '""' : output}
             </pre>
           ) : (
-            <p className="text-xs text-muted-foreground">
-              Structured result — expand Raw to inspect.
-            </p>
+            <p className="text-xs text-muted-foreground">{labels.structuredResult}</p>
           )}
         </section>
       )}
@@ -218,18 +256,30 @@ function ToolDetails({ block, resolveResource, resourceLabels }: AcpToolCallView
           open={rawOpen}
           onToggle={(event) => setRawOpen(event.currentTarget.open)}
         >
-          <summary className="cursor-pointer text-muted-foreground">Raw</summary>
+          <summary className="cursor-pointer text-muted-foreground">{labels.raw}</summary>
           {rawOpen && (
             <div className="mt-2 space-y-2">
-              {block.title && <RawDetail label="Title" value={block.title} />}
+              {block.title && <RawDetail label={labels.title} value={block.title} />}
               {hasInput && (
-                <RawDetail label="Input" testId="acp-tool-raw-input" value={block.rawInput} />
+                <RawDetail
+                  label={labels.input}
+                  testId="acp-tool-raw-input"
+                  value={block.rawInput}
+                />
               )}
               {hasOutput && (
-                <RawDetail label="Output" testId="acp-tool-raw-output" value={block.rawOutput} />
+                <RawDetail
+                  label={labels.output}
+                  testId="acp-tool-raw-output"
+                  value={block.rawOutput}
+                />
               )}
               {hasContent && (
-                <RawDetail label="Content" testId="acp-tool-raw-content" value={block.content} />
+                <RawDetail
+                  label={labels.content}
+                  testId="acp-tool-raw-content"
+                  value={block.content}
+                />
               )}
             </div>
           )}
@@ -239,14 +289,21 @@ function ToolDetails({ block, resolveResource, resourceLabels }: AcpToolCallView
   );
 }
 
-function inputDetail(value: unknown, shell: boolean): { label: string; value: string } | undefined {
+function inputDetail(
+  value: unknown,
+  shell: boolean,
+  labels: AcpToolDetailLabels,
+): { label: string; value: string } | undefined {
   const scalar = scalarText(value);
   if (scalar !== undefined)
-    return { label: shell && typeof value === "string" ? "Command" : "Input", value: scalar };
+    return {
+      label: shell && typeof value === "string" ? labels.command : labels.input,
+      value: scalar,
+    };
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const fields = value as Record<string, unknown>;
   for (const [key, label] of inputFields)
-    if (typeof fields[key] === "string") return { label, value: fields[key] };
+    if (typeof fields[key] === "string") return { label: labels[label], value: fields[key] };
   return undefined;
 }
 

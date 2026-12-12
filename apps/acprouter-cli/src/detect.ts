@@ -20,6 +20,7 @@ export interface DetectionResult {
 const DETECTORS: Record<string, { binary: string; versionArgs: string[] }> = {
   "claude-acp": { binary: "claude", versionArgs: ["--version"] },
   "codex-acp": { binary: "codex", versionArgs: ["--version"] },
+  antigravity: { binary: "agy", versionArgs: ["--version"] },
 };
 
 export const KNOWN_AGENT_SLUGS = Object.keys(DETECTORS);

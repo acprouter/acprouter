@@ -3,13 +3,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { closeSpawnedAgent, spawnAndInitializeAgent } from "./agent-spawn";
+import { closeSpawnedAgent, type SpawnedAgent, spawnAndInitializeAgent } from "./agent-spawn";
 
-const fixture = fileURLToPath(new URL("./__fixtures__/fake-stdio-agent.mjs", import.meta.url));
-afterEach(() => {
+const fixture = fileURLToPath(new URL("./__fixtures__/fake-codex-app-server.mjs", import.meta.url));
+const children: SpawnedAgent[] = [];
+afterEach(async () => {
+  for (const child of children.splice(0)) await closeSpawnedAgent(child);
   vi.unstubAllEnvs();
 });
-describe("agent command shim launch", () => {
+describe("native Codex stop proxy launch ownership", () => {
   it.skipIf(process.platform !== "win32")(
     "terminates the agent behind a Windows command shim",
     async () => {
@@ -69,6 +71,53 @@ describe("agent command shim launch", () => {
         resolveDistribution: () => ({ command: "agent-test", args: [fixture] }),
       });
       try {
+        expect(child.initializeResult.protocolVersion).toBe(1);
+      } finally {
+        await closeSpawnedAgent(child);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it.each(["codex-acp", "claude-acp"])(
+    "sets the private native proxy override only for Codex (%s)",
+    async (registrySlug) => {
+      vi.stubEnv("CODEX_PATH", "/task-owned/native-codex");
+      const child = await spawnAndInitializeAgent({
+        registrySlug,
+        dir: path.dirname(fixture),
+        resolveDistribution: () => ({ command: process.execPath, args: [fixture] }),
+      });
+      children.push(child);
+      expect(child.initializeResult._meta).toEqual({
+        proxyConfigured: registrySlug === "codex-acp",
+        explicitBackendPreserved: registrySlug === "codex-acp",
+        proxyNodeConfigured: registrySlug === "codex-acp",
+      });
+      expect(process.env.CODEX_PATH).toBe("/task-owned/native-codex");
+    },
+  );
+  it("spawns and initializes Antigravity through the real (unmocked) pathBinary resolution", async () => {
+    // No resolveDistribution override: this exercises the REAL resolveAgentDistribution("antigravity"),
+    // which must resolve to the registry's pathBinary command ("agy", ["acp"]) and spawn it directly
+    // (no npx wrapper) -- proving the full chain registry lookup -> spawn spec -> real child_process.spawn
+    // -> real stdio JSON-RPC -> real ACP `initialize` handshake, the same way claude-acp/codex-acp are
+    // proven above, just for a provider with no npm package at all.
+    const dir = mkdtempSync(path.join(tmpdir(), "acp antigravity "));
+    const windows = process.platform === "win32";
+    const shim = path.join(dir, windows ? "agy.cmd" : "agy");
+    writeFileSync(
+      shim,
+      windows
+        ? `@"${process.execPath}" "${fixture}" %*\r\n`
+        : `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv("PATH", `${dir}${path.delimiter}${process.env.PATH ?? ""}`);
+    try {
+      const child = await spawnAndInitializeAgent({ registrySlug: "antigravity", dir });
+      try {
+        expect(child.spawnSpec).toEqual({ command: "agy", args: ["acp"] });
         expect(child.initializeResult.protocolVersion).toBe(1);
       } finally {
         await closeSpawnedAgent(child);

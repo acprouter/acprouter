@@ -44,6 +44,37 @@ export type AcpModelIconRenderer = (props: {
   name: string;
   className?: string;
 }) => ReactNode;
+export interface AcpModelPickerLabels {
+  model: string;
+  reasoning: string;
+  context: string;
+  notReported: string;
+  contextValue: (value: string) => string;
+  maxOutput: (value: string) => string;
+  contextTitle: (value: string) => string;
+  contextWindow: (value: string) => string;
+  reportedContext: (value: string) => string;
+  contextCapacity: (value: string) => string;
+  contextUnreported: string;
+  sessionCost: (value: string) => string;
+  summary: (model: string, reasoning: string | undefined, context: string) => string;
+}
+const defaultPickerLabels: AcpModelPickerLabels = {
+  model: "Model",
+  reasoning: "Reasoning",
+  context: "Context",
+  notReported: "Not reported",
+  contextValue: (value) => `${value} context`,
+  maxOutput: (value) => `${value} max output`,
+  contextTitle: (value) => `Context: ${value}`,
+  contextWindow: (value) => `Context window: ${value}`,
+  reportedContext: (value) => `Last reported context: ${value} tokens`,
+  contextCapacity: (value) => `Context window: ${value} tokens`,
+  contextUnreported: "Context window not reported",
+  sessionCost: (value) => `Session cost: ${value}`,
+  summary: (model, reasoning, context) =>
+    `Current model: ${model}. ${reasoning ? `Reasoning: ${reasoning}. ` : ""}Context window: ${context}.`,
+};
 export const formatTokenCount = (value?: number | null): string | undefined => {
   if (!value || !Number.isFinite(value) || value <= 0) return undefined;
   if (value >= 1_000_000) return `${Number((value / 1_000_000).toFixed(2))}M`;
@@ -52,16 +83,19 @@ export const formatTokenCount = (value?: number | null): string | undefined => {
 };
 export function AcpModelContextMeta({
   option,
+  labels: supplied,
 }: {
   option: { contextWindowTokens?: number | null; maxOutputTokens?: number | null };
+  labels?: Partial<AcpModelPickerLabels>;
 }) {
+  const labels = { ...defaultPickerLabels, ...supplied };
   const context = formatTokenCount(option.contextWindowTokens);
   const output = formatTokenCount(option.maxOutputTokens);
   if (!context && !output) return null;
   return (
     <span className="flex flex-wrap gap-x-2 text-xs text-muted-foreground">
-      {context && <span>{context} context</span>}
-      {output && <span>{output} max output</span>}
+      {context && <span>{labels.contextValue(context)}</span>}
+      {output && <span>{labels.maxOutput(output)}</span>}
     </span>
   );
 }
@@ -69,9 +103,11 @@ export function AcpModelContextMeta({
 function ModelOptionLabel({
   option,
   renderIcon,
+  labels,
 }: {
   option: AcpModelPickerOption;
   renderIcon?: AcpModelIconRenderer;
+  labels?: Partial<AcpModelPickerLabels>;
 }) {
   const Icon = option.icon;
   return (
@@ -95,7 +131,7 @@ function ModelOptionLabel({
         {option.detail && (
           <span className="truncate text-xs text-muted-foreground">{option.detail}</span>
         )}
-        <AcpModelContextMeta option={option} />
+        <AcpModelContextMeta option={option} labels={labels} />
       </span>
     </span>
   );
@@ -115,6 +151,7 @@ export function AcpModelPicker({
   contextUsage,
   showContextInTrigger = true,
   className,
+  labels: supplied,
 }: {
   modelOption: AcpPickerModelSelect | null;
   thinkingOption?: AcpPickerSelect | null;
@@ -130,7 +167,9 @@ export function AcpModelPicker({
   /** Show context usage or capacity beside the model in the compact trigger. */
   showContextInTrigger?: boolean;
   className?: string;
+  labels?: Partial<AcpModelPickerLabels>;
 }) {
+  const labels = { ...defaultPickerLabels, ...supplied };
   const currentChoice = modelOption?.options.find(
     (option) => option.value === modelOption.currentValue,
   );
@@ -156,8 +195,8 @@ export function AcpModelPicker({
   const label = thinkingOption
     ? (thinkingLabel ?? thinkingOption.name)
     : contextUsage
-      ? "Context"
-      : "Model";
+      ? labels.context
+      : labels.model;
   const thinkingName =
     thinkingOption?.options.find((choice) => choice.value === thinkingOption.currentValue)?.name ??
     thinkingOption?.currentValue;
@@ -211,7 +250,7 @@ export function AcpModelPicker({
             type="button"
             variant="ghost"
             size="sm"
-            aria-label={modelOption?.name ?? label}
+            aria-label={modelOption ? labels.model : label}
             aria-describedby={descriptionId}
             aria-busy={Boolean(requestedModel && disabled)}
             disabled={disabled}
@@ -222,7 +261,7 @@ export function AcpModelPicker({
             title={[
               modelName,
               thinkingName,
-              showContextInTrigger && contextLabel && `Context: ${contextLabel}`,
+              showContextInTrigger && contextLabel && labels.contextTitle(contextLabel),
             ]
               .filter(Boolean)
               .join(" · ")}
@@ -252,7 +291,7 @@ export function AcpModelPicker({
               <span
                 className="hidden shrink-0 text-[11px] tabular-nums text-muted-foreground @[22rem]/model-picker:inline"
                 role="img"
-                aria-label={`Context window: ${contextLabel}`}
+                aria-label={labels.contextWindow(contextLabel)}
               >
                 {contextLabel}
               </span>
@@ -272,17 +311,19 @@ export function AcpModelPicker({
         >
           <div className="border-b border-border px-2 py-2 text-xs text-muted-foreground">
             <span className="block font-medium text-foreground">
-              {modelName || modelOption?.name || "Model"}
+              {modelName || modelOption?.name || labels.model}
             </span>
             {contextUsage && contextLabel ? (
-              <span>Last reported context: {contextLabel} tokens</span>
+              <span>{labels.reportedContext(contextLabel)}</span>
             ) : capacity ? (
-              <span>Context window: {formatTokenCount(capacity)} tokens</span>
+              <span>
+                {labels.contextCapacity(formatTokenCount(capacity) ?? labels.notReported)}
+              </span>
             ) : (
-              <span>Context window not reported</span>
+              <span>{labels.contextUnreported}</span>
             )}
             {contextUsage?.cost && (
-              <span className="block">Session cost: {formatAcpCost(contextUsage.cost)}</span>
+              <span className="block">{labels.sessionCost(formatAcpCost(contextUsage.cost))}</span>
             )}
           </div>
           {modelOption ? (
@@ -316,7 +357,11 @@ export function AcpModelPicker({
                     >
                       {isCurrent ? <Check className="absolute left-2 size-3.5" /> : null}
                       <span className="min-w-0">
-                        <ModelOptionLabel option={choice} renderIcon={renderModelIcon} />
+                        <ModelOptionLabel
+                          option={choice}
+                          renderIcon={renderModelIcon}
+                          labels={labels}
+                        />
                         <span className="block text-xs text-muted-foreground">
                           {choiceLabel}: {levelName}
                         </span>
@@ -369,7 +414,11 @@ export function AcpModelPicker({
                       onChange(choice.value);
                     }}
                   >
-                    <ModelOptionLabel option={choice} renderIcon={renderModelIcon} />
+                    <ModelOptionLabel
+                      option={choice}
+                      renderIcon={renderModelIcon}
+                      labels={labels}
+                    />
                   </DropdownMenuRadioItem>
                 );
               })}
@@ -390,9 +439,11 @@ export function AcpModelPicker({
         </DropdownMenuContent>
       </DropdownMenu>
       <span id={descriptionId} className="sr-only">
-        Current model: {modelName ?? "Not reported"}.{" "}
-        {thinkingName ? `Reasoning: ${thinkingName}. ` : ""}
-        Context window: {contextLabel ?? "Not reported"}.
+        {labels.summary(
+          modelName ?? labels.notReported,
+          thinkingName,
+          contextLabel ?? labels.notReported,
+        )}
       </span>
       {error && showError ? (
         <p className="max-w-64 whitespace-normal text-xs text-destructive" role="alert">

@@ -48,6 +48,7 @@ interface RedisStorageOptions {
 
 interface RateLimitConfigOptions {
   appName: string;
+  changeEmail?: boolean;
   env?: Record<string, string | undefined>;
   getClient?: () => Promise<RedisCommandClient>;
 }
@@ -369,6 +370,9 @@ export function getBetterAuthRateLimitConfig(
       "/sign-up/email": rule("BETTER_AUTH_RATE_LIMIT_SIGN_UP", 300, 5),
       "/request-password-reset": rule("BETTER_AUTH_RATE_LIMIT_PASSWORD_RESET", 300, 3),
       "/send-verification-email": rule("BETTER_AUTH_RATE_LIMIT_VERIFICATION", 60, 1),
+      ...(options.changeEmail
+        ? { "/change-email": rule("BETTER_AUTH_RATE_LIMIT_CHANGE_EMAIL", 3600, 10) }
+        : {}),
       "/sign-in/wechat-miniapp": rule("BETTER_AUTH_RATE_LIMIT_WECHAT_MINIAPP", 60, 5),
     },
   };
