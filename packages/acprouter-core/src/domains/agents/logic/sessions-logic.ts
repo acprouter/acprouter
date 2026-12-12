@@ -2,6 +2,7 @@ import { buildPromptContent } from "@acp-ui/core/prompt";
 import {
   type AgentSessionStreamEventVO,
   type AnswerAgentSessionPermissionOutput,
+  type ChannelFilesPromptBinding,
   type PromptAttachmentInput,
   parseBridgeSessionMeta,
 } from "@acprouter/contract";
@@ -39,11 +40,16 @@ import {
   rememberSessionCapabilities,
 } from "./session-capabilities-registry";
 import {
+  getSessionChannelFiles,
+  rememberSessionChannelFiles,
+} from "./session-channel-files-registry";
+import {
   collectSessionConfigurationUpdates,
   getSessionConfiguration,
   getSessionConfigurationRevisions,
   rememberSessionConfiguration,
 } from "./session-config-registry";
+import { requestSessionElicitation } from "./session-elicitation-relay";
 import { sweepAgentSessionEvents } from "./session-events-logic";
 import {
   answerSessionPermission,
@@ -312,7 +318,7 @@ async function dialRemoteAcpConnectionForSession(
 
   const socket = await dialRemoteAcpSocket(agent.endpoint, bearerToken);
   const dbPromise = Promise.resolve(db);
-  const connection = acp
+  const connection: acp.ClientConnection = acp
     .client({ name: "acprouter" })
     .onNotification(acp.methods.client.session.update, (ctx) => {
       emitSessionUpdate(dbPromise, ctx.params.sessionId, ctx.params.update);
@@ -328,9 +334,22 @@ async function dialRemoteAcpConnectionForSession(
         },
       ).then((outcome) => ({ outcome })),
     )
+    .onRequest("elicitation/create", async (ctx): Promise<acp.CreateElicitationResponse> => {
+      if (!("sessionId" in ctx.params) || typeof ctx.params.sessionId !== "string")
+        return { action: "decline" as const };
+      const sessionId = ctx.params.sessionId;
+      const ownsSession = async (): Promise<boolean> =>
+        getRemoteSessionConnection(sessionId)?.connection === connection &&
+        (await getSessionAgentId(db, sessionId)) === agent.id;
+      if (!(await ownsSession())) return { action: "decline" as const };
+      const response = await requestSessionElicitation(ctx.params, { signal: ctx.signal });
+      return (await ownsSession()) ? response : { action: "cancel" as const };
+    })
     .connect(streamFromWebSocket(socket));
 
-  const initializeResult = await performAcpInitializeHandshake(connection, socket, agent.endpoint);
+  const initializeResult = await performAcpInitializeHandshake(connection, socket, agent.endpoint, {
+    elicitation: { form: {}, url: {} },
+  });
   return { connection, socket, initializeResult };
 }
 
@@ -403,6 +422,11 @@ export async function startAgentSession(
   rememberSessionCapabilities(
     response.sessionId,
     parseBridgeSessionMeta(response._meta)?.promptCapabilities ?? null,
+  );
+  rememberSessionChannelFiles(
+    response.sessionId,
+    connection,
+    agent.kind === "bridged" ? parseBridgeSessionMeta(response._meta)?.channelFiles : undefined,
   );
 
   // Locks the agent row with `FOR UPDATE` inside the same transaction as the
@@ -575,6 +599,11 @@ export async function loadAgentSession(
         input.sessionId,
         parseBridgeSessionMeta(response._meta)?.promptCapabilities ?? null,
       );
+      rememberSessionChannelFiles(
+        input.sessionId,
+        connection,
+        parseBridgeSessionMeta(response._meta)?.channelFiles,
+      );
       return await complete(response, connection);
     } catch (error) {
       if (error instanceof acp.RequestError && error.code === -32601) {
@@ -733,6 +762,8 @@ export async function* promptAgentSession(
     attachments?: PromptAttachmentInput[];
     /** Consumer ACP content, kept in its original order after session negotiation. */
     prompt?: readonly acp.ContentBlock[];
+    /** Router/CLI file-transfer fence; never passed to the wrapped native adapter. */
+    channelFiles?: ChannelFilesPromptBinding;
   },
 ): AsyncGenerator<AgentSessionStreamEventVO, void, void> {
   await requireOwnedSession(db, input);
@@ -762,6 +793,10 @@ export async function* promptAgentSession(
   const { prompt, notes } = input.prompt
     ? { prompt: validateConsumerPrompt(input.prompt, promptCapabilities), notes: [] }
     : buildPromptContent(input.text, input.attachments, promptCapabilities);
+  if (input.channelFiles && !getSessionChannelFiles(input.sessionId, connection))
+    throw new ORPCError("PRECONDITION_FAILED", {
+      message: "CHANNEL_FILES_UNSUPPORTED: this native session has no current file bridge.",
+    });
   const finish = beginSessionOperation(input.sessionId, "prompt");
   try {
     await requireOwnedSession(db, input);
@@ -785,6 +820,7 @@ export async function* promptAgentSession(
     .request(acp.methods.agent.session.prompt, {
       sessionId: input.sessionId,
       prompt,
+      ...(input.channelFiles ? { _meta: { channelFiles: input.channelFiles } } : {}),
     })
     .then((response) => {
       emitSessionTerminal(Promise.resolve(db), input.sessionId, {

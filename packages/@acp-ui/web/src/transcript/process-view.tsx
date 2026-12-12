@@ -36,6 +36,9 @@ export interface AcpProcessLabels {
   planTitle: string;
   planProgress: (completed: number, total: number) => string;
   usage?: (usage: AcpTurnUsage) => string;
+  planCompleted?: string;
+  planInProgress?: string;
+  planPending?: string;
 }
 export const defaultProcessLabels: AcpProcessLabels = {
   workingFor: (duration) => `Working for ${duration}`,
@@ -230,15 +233,18 @@ export function AcpPlanView({
             data-status={entry.status}
           >
             {entry.status === "completed" ? (
-              <CheckIcon aria-label="Completed" className="mt-0.5 size-4 shrink-0 text-primary" />
+              <CheckIcon
+                aria-label={labels.planCompleted ?? "Completed"}
+                className="mt-0.5 size-4 shrink-0 text-primary"
+              />
             ) : entry.status === "in_progress" ? (
               <Loader2Icon
-                aria-label="In progress"
+                aria-label={labels.planInProgress ?? "In progress"}
                 className="mt-0.5 size-4 shrink-0 animate-spin"
               />
             ) : (
               <CircleIcon
-                aria-label="Pending"
+                aria-label={labels.planPending ?? "Pending"}
                 className="mt-0.5 size-4 shrink-0 text-muted-foreground"
               />
             )}

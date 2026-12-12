@@ -41,6 +41,21 @@ export type SessionStreamEvent =
   | { type: "turn_ended"; stopReason: acp.StopReason }
   | { type: "session_ended"; reason: string };
 
+/**
+ * Codex ACP versions before the typed-notice extension encode diagnostics as
+ * an unscoped `agent_message_chunk` (without `messageId`). Those chunks are
+ * transport diagnostics, not model output, so forwarding them would make a
+ * warning such as "Model metadata ... not found" appear as the assistant's
+ * reply. Keep the filter narrow: only id-less text chunks with the two
+ * diagnostic prefixes used by the Codex adapter are suppressed.
+ */
+export function isDiagnosticAgentMessageChunk(update: acp.SessionUpdate): boolean {
+  if (update.sessionUpdate !== "agent_message_chunk" || update.messageId) return false;
+  if (update.content.type !== "text") return false;
+  const text = update.content.text.trimStart();
+  return text.startsWith("Warning:") || text.startsWith("Config warning:");
+}
+
 /** The internal relay shape → the exact wire shape the browser receives (`AgentSessionStreamEventVO`) — also what gets persisted as `payload` (task #12), so history read back later is byte-identical to what a live viewer saw. Exported for `sessions-logic.ts`'s own `for await` loop, which yields this same mapping to the browser. */
 export function toStreamEventVO(event: SessionStreamEvent): AgentSessionStreamEventVO {
   switch (event.type) {
@@ -284,6 +299,10 @@ export function emitSessionUpdate(
   sessionId: string,
   update: acp.SessionUpdate,
 ): void {
+  if (isDiagnosticAgentMessageChunk(update)) {
+    console.warn(`[acprouter] suppressed ACP diagnostic for session=${sessionId}`);
+    return;
+  }
   if (getHistoryReplays().has(sessionId)) return;
   observeSessionConfigurationUpdate(sessionId, update);
   const event: SessionStreamEvent = { type: "session_update", update };

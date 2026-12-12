@@ -1,10 +1,20 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import type { BridgeInitializeMeta, BridgeSessionMeta } from "@acprouter/contract";
+import {
+  BeginChannelFilesInputSchema,
+  type BridgeInitializeMeta,
+  type BridgeSessionMeta,
+  CHANNEL_FILE_METHODS,
+  ChannelFilesPromptBindingSchema,
+  ChannelFilesScopeSchema,
+  ReadChannelFileInputSchema,
+  WriteChannelFileInputSchema,
+} from "@acprouter/contract";
 import * as acp from "@agentclientprotocol/sdk";
 import type { AuthStatus } from "../config";
 import { detectAgent } from "../detect";
 import { resolveAgentDistribution, type SpawnSpec } from "./agent-distribution";
 import { type SpawnedAgent, spawnAndInitializeAgent } from "./agent-spawn";
+import { ChannelFileService, ChannelFilesError } from "./channel-files";
 import { terminateAgent } from "./terminate-agent";
 
 /**
@@ -86,9 +96,10 @@ function readRegistrySlug(params: acp.NewSessionRequest | acp.LoadSessionRequest
  *
  * 1. Registry-only spawning — `resolveAgentDistribution` is the only path
  *    from a Router-supplied string to `child_process.spawn`, and it only
- *    ever produces `npx <pinned package>@<pinned version>`. There is no
- *    field anywhere in this handler that takes a command/args from the
- *    Router and hands it to `spawn`.
+ *    ever produces a pinned command from this machine's own registry copy
+ *    (`npx <pinned package>@<pinned version>`, or a `pathBinary` command
+ *    like `agy acp`). There is no field anywhere in this handler that takes
+ *    a command/args from the Router and hands it to `spawn`.
  * 2. Local-only cwd — every `NewSessionRequest` sent to the spawned
  *    process uses `deps.dir`, never `ctx.params.cwd`. `ctx.params.cwd` is
  *    never read anywhere below.
@@ -110,6 +121,29 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
   const log = deps.log ?? (() => {});
   const resolveDistribution = deps.resolveDistribution ?? resolveAgentDistribution;
   let routerConnection: acp.AgentConnection | null = null;
+  const channelFiles = new ChannelFileService(deps.dir, (sessionId) => {
+    const session = sessions.get(sessionId);
+    return session &&
+      routerConnection &&
+      !routerConnection.signal.aborted &&
+      !session.inner.signal.aborted &&
+      session.child.exitCode === null
+      ? { session, connection: routerConnection }
+      : undefined;
+  });
+
+  const fileOperation = async <T>(operation: () => Promise<T>): Promise<T> => {
+    try {
+      return await operation();
+    } catch (error) {
+      throw acp.RequestError.invalidParams(
+        { code: error instanceof ChannelFilesError ? error.code : "FILE_UNAVAILABLE" },
+        error instanceof ChannelFilesError
+          ? error.message
+          : "Channel file operation is unavailable.",
+      );
+    }
+  };
   let disposed = false;
   let reportedDisconnected = false;
   const pendingUpdates = new Map<acp.SessionId, Set<Promise<void>>>();
@@ -259,6 +293,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
         _meta: {
           ...(response._meta ?? {}),
           promptCapabilities: spawned.initializeResult.agentCapabilities?.promptCapabilities ?? {},
+          channelFiles: channelFiles.capability,
         } satisfies BridgeSessionMeta & Record<string, unknown>,
       },
       activePrompt: null,
@@ -385,6 +420,25 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
         _meta: meta,
       };
     })
+    .onRequest(CHANNEL_FILE_METHODS.begin, BeginChannelFilesInputSchema, (ctx) =>
+      fileOperation(async () => {
+        idleSession(ctx.params);
+        await channelFiles.sweep();
+        return channelFiles.begin(ctx.params);
+      }),
+    )
+    .onRequest(CHANNEL_FILE_METHODS.write, WriteChannelFileInputSchema, (ctx) =>
+      fileOperation(() => channelFiles.write(ctx.params)),
+    )
+    .onRequest(CHANNEL_FILE_METHODS.commit, ChannelFilesScopeSchema, (ctx) =>
+      fileOperation(() => channelFiles.commit(ctx.params)),
+    )
+    .onRequest(CHANNEL_FILE_METHODS.read, ReadChannelFileInputSchema, (ctx) =>
+      fileOperation(() => channelFiles.read(ctx.params)),
+    )
+    .onRequest(CHANNEL_FILE_METHODS.release, ChannelFilesScopeSchema, (ctx) =>
+      fileOperation(() => channelFiles.release(ctx.params)),
+    )
     .onRequest(acp.methods.agent.session.new, async (ctx) => {
       const registrySlug = resolveSessionSlug(ctx.params);
       const spawned = await spawnSession(registrySlug);
@@ -543,21 +597,39 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
           "bridge session still has an active prompt",
         );
       }
+      const rawFileBinding = ctx.params._meta?.channelFiles;
+      const fileBinding =
+        rawFileBinding === undefined
+          ? undefined
+          : ChannelFilesPromptBindingSchema.safeParse(rawFileBinding);
+      if (fileBinding && !fileBinding.success)
+        throw acp.RequestError.invalidParams(null, "Invalid channel file prompt binding.");
+      let finishFiles: () => void;
+      try {
+        finishFiles = channelFiles.startPrompt(ctx.params.sessionId, fileBinding?.data);
+      } catch (error) {
+        throw acp.RequestError.invalidParams(
+          { code: error instanceof ChannelFilesError ? error.code : "FILE_UNAVAILABLE" },
+          "Channel file transfer is not ready for this prompt.",
+        );
+      }
       const promptToken = Symbol("active prompt");
       session.activePrompt = promptToken;
       // Flush updates already emitted by the child before the terminal
       // response closes the Router's event stream. Never retry the prompt.
       try {
-        const result = await session.inner.agent.request(
-          acp.methods.agent.session.prompt,
-          ctx.params,
-        );
+        const { channelFiles: _channelFiles, ...nativeMeta } = ctx.params._meta ?? {};
+        const result = await session.inner.agent.request(acp.methods.agent.session.prompt, {
+          ...ctx.params,
+          _meta: nativeMeta,
+        });
         await Promise.all(pendingUpdates.get(ctx.params.sessionId) ?? []);
         return result;
       } finally {
         // The child, rather than the outer socket, owns this lock. Closing
         // an outer request cannot permit another turn while it still runs.
         if (session.activePrompt === promptToken) session.activePrompt = null;
+        finishFiles();
       }
     })
     .onNotification(acp.methods.agent.session.cancel, (ctx) => {
@@ -575,6 +647,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
     const live = [...sessions.values()];
     sessions.clear();
     await Promise.all(live.map(async (session) => closeSession(session)));
+    await channelFiles.close();
   }
 
   return { app, disposeAllSessions };

@@ -1,4 +1,5 @@
 import type { PromptCapabilities } from "@agentclientprotocol/sdk";
+import { forgetSessionChannelFiles } from "./session-channel-files-registry";
 import { forgetSessionConfiguration } from "./session-config-registry";
 
 /**
@@ -58,5 +59,6 @@ export function getSessionCapabilities(sessionId: string): PromptCapabilities | 
 /** Called when a session ends, so a long-lived Router process does not accumulate one entry per session forever. */
 export function forgetSessionCapabilities(sessionId: string): void {
   getRegistry().delete(sessionId);
+  forgetSessionChannelFiles(sessionId);
   forgetSessionConfiguration(sessionId);
 }

@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchProtocolMatrix, fetchRegistry, getAgentCatalog } from "./registry-sync";
+import {
+  fetchProtocolMatrix,
+  fetchRegistry,
+  getAgentCatalog,
+  resolvePinnedDistribution,
+} from "./registry-sync";
 
 describe("registry-sync", () => {
   afterEach(() => {
@@ -39,13 +44,13 @@ describe("registry-sync", () => {
     expect(byId.has("codex-acp")).toBe(true);
   });
 
-  it("getAgentCatalog resolves the two bridged MVP entries plus the static Buda entry, never empty", async () => {
+  it("getAgentCatalog resolves the two upstream bridged MVP entries plus the local Antigravity and static Buda entries, never empty", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(() => Promise.reject(new Error("network down"))),
     );
     const catalog = await getAgentCatalog();
-    expect(catalog).toHaveLength(3);
+    expect(catalog).toHaveLength(4);
 
     const claude = catalog.find((e) => e.id === "claude-acp");
     expect(claude).toMatchObject({ kind: "bridged", source: "pinned" });
@@ -54,6 +59,12 @@ describe("registry-sync", () => {
     const codex = catalog.find((e) => e.id === "codex-acp");
     expect(codex).toMatchObject({ kind: "bridged", source: "pinned" });
     expect(codex?.version).toMatch(/^\d+\.\d+\.\d+$/);
+
+    // Antigravity has no counterpart in the upstream ACP registry that
+    // claude-acp/codex-acp resolve against — it must still show up, sourced
+    // locally rather than "pinned" (which would wrongly imply an upstream mirror).
+    const antigravity = catalog.find((e) => e.id === "antigravity");
+    expect(antigravity).toMatchObject({ kind: "bridged", source: "static", name: "Antigravity" });
 
     const buda = catalog.find((e) => e.id === "buda");
     expect(buda).toMatchObject({ kind: "remote-acp", source: "static", version: null });
@@ -79,5 +90,17 @@ describe("registry-sync", () => {
     const catalog = await getAgentCatalog();
     const claude = catalog.find((e) => e.id === "claude-acp");
     expect(claude).toMatchObject({ version: "9.9.9", source: "live" });
+  });
+
+  it("resolvePinnedDistribution resolves Antigravity's pathBinary without a network call", () => {
+    expect(resolvePinnedDistribution("antigravity")).toEqual({
+      pathBinary: { command: "agy", args: ["acp"] },
+    });
+  });
+
+  it("resolvePinnedDistribution still resolves upstream-mirrored slugs after adding local entries", () => {
+    expect(resolvePinnedDistribution("claude-acp")).toEqual({
+      npx: { package: "@agentclientprotocol/claude-agent-acp@0.67.0" },
+    });
   });
 });

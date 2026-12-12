@@ -20,6 +20,13 @@ import {
   readSessionHistoryPage,
   sweepAgentSessionEvents,
 } from "./session-events-logic";
+import {
+  emitSessionUpdate,
+  flushSessionEvents,
+  isDiagnosticAgentMessageChunk,
+  stopWatchingSession,
+  watchSession,
+} from "./session-relay-registry";
 import { insertActiveSession } from "./session-status-logic";
 
 const SCRATCH_DIR = ".data/session-events-logic-test";
@@ -101,6 +108,37 @@ describe("session-events-logic", () => {
     await insertActiveSession(db, { id: sessionId, agentId, consumerId: null });
     return sessionId;
   }
+
+  it("drops id-less Codex warning chunks before they become assistant output", async () => {
+    const sessionId = await createSession();
+    const diagnostic = {
+      sessionUpdate: "agent_message_chunk" as const,
+      content: {
+        type: "text" as const,
+        text: "Warning: Model metadata for `gpt-6.1-sol` not found.\n\n",
+      },
+    };
+    const normal = {
+      sessionUpdate: "agent_message_chunk" as const,
+      messageId: "assistant-1",
+      content: { type: "text" as const, text: "ACP_MOONROUTER_OK" },
+    };
+
+    expect(isDiagnosticAgentMessageChunk(diagnostic)).toBe(true);
+    expect(isDiagnosticAgentMessageChunk(normal)).toBe(false);
+
+    const watcher = watchSession(sessionId);
+    emitSessionUpdate(Promise.resolve(db), sessionId, diagnostic);
+    emitSessionUpdate(Promise.resolve(db), sessionId, normal);
+    const next = await watcher.next();
+    expect(next.value).toEqual({ type: "session_update", update: normal });
+    stopWatchingSession(sessionId);
+    await flushSessionEvents(sessionId);
+
+    expect(await listSessionEvents(db, sessionId)).toEqual([
+      { type: "session_update", update: normal },
+    ]);
+  });
 
   it("appendSessionEvent persists real rows, and listSessionEvents reads them back in seq order regardless of insertion order", async () => {
     const sessionId = await createSession();

@@ -12,6 +12,13 @@ export interface RegistryDistribution {
   npx?: { package: string; args?: string[] };
   binary?: { url: string };
   uvx?: { package: string; args?: string[] };
+  /**
+   * A bare binary the person at the machine installs and signs in to
+   * themselves — no npm package, no downloadable archive (e.g. Antigravity's
+   * `agy` CLI). Resolves to that binary via PATH, same as `npx`/`uvx` resolve
+   * via their own package managers, just with nothing for acprouter to fetch.
+   */
+  pathBinary?: { command: string; args?: string[] };
 }
 
 export interface RegistryAgentEntry {
@@ -109,25 +116,49 @@ export async function fetchProtocolMatrix(): Promise<{
 }
 
 /**
+ * Bridged agents with no counterpart in the official ACP community registry
+ * (`pinned-registry.json` is a pinned *mirror* of that upstream source —
+ * spec §6/§9 Phase 1 — and must not carry entries the next real sync didn't
+ * put there). Antigravity's `agy` CLI isn't published to that registry; it
+ * lives here instead, entirely local to acprouter, so it survives — and is
+ * never contradicted by — a future live `fetchRegistry()` sync.
+ */
+const LOCAL_AGENT_ENTRIES: RegistryAgentEntry[] = [
+  {
+    id: "antigravity",
+    name: "Antigravity",
+    version: "unpinned",
+    description: "Google's Antigravity agentic coding CLI, spoken over ACP.",
+    distribution: { pathBinary: { command: "agy", args: ["acp"] } },
+  },
+];
+
+/**
  * Registry-only spawning (spec §8.2), for `acprouter-cli` — never the
  * Router, which never spawns anything (spec §5.1/§5.2). Resolves ONLY
- * against the pinned JSON bundled into this package's own build, unlike
- * `fetchRegistry` above: the whole point of this lookup is that it must not
- * depend on, or be steerable through, a network call at spawn time — a
- * Router that could influence what "the registry" says would defeat the
- * invariant it exists to enforce.
+ * against the pinned JSON bundled into this package's own build, plus the
+ * local-only entries above, unlike `fetchRegistry` above: the whole point of
+ * this lookup is that it must not depend on, or be steerable through, a
+ * network call at spawn time — a Router that could influence what "the
+ * registry" says would defeat the invariant it exists to enforce.
  */
 export function resolvePinnedDistribution(registrySlug: string): RegistryDistribution | null {
+  const local = LOCAL_AGENT_ENTRIES.find((a) => a.id === registrySlug);
+  if (local) return local.distribution;
   const entry = (pinnedRegistry as RawRegistryFile).agents.find((a) => a.id === registrySlug);
   return entry?.distribution ?? null;
 }
 
-/** The MVP's bridged catalog entries (spec §9 Phase 1) — resolved against the real registry, not hand-typed. */
+/** The MVP's bridged catalog entries resolved against the real upstream registry (spec §9 Phase 1). */
 const MVP_BRIDGED_SLUGS = ["claude-acp", "codex-acp"] as const;
+
+/** Bridged catalog entries sourced from `LOCAL_AGENT_ENTRIES` instead of the upstream registry. */
+const MVP_LOCAL_BRIDGED_SLUGS = ["antigravity"] as const;
 
 const MVP_DISPLAY_NAMES: Record<string, string> = {
   "claude-acp": "Claude Code",
   "codex-acp": "Codex",
+  antigravity: "Antigravity",
 };
 
 /**
@@ -145,9 +176,11 @@ export function displayNameForRegistrySlug(registrySlug: string): string {
 
 /**
  * The full MVP catalog: the two bridged entries resolved from the synced
- * registry, plus Buda — which is `remote-acp` and not eligible for official
- * registry listing at all (no URL-based `distribution` exists), so it
- * stays a static entry rather than something "synced".
+ * upstream registry, the local-only bridged entries (Antigravity) resolved
+ * from `LOCAL_AGENT_ENTRIES` instead, plus Buda — which is `remote-acp` and
+ * not eligible for official registry listing at all (no URL-based
+ * `distribution` exists), so it stays a static entry rather than something
+ * "synced".
  */
 export async function getAgentCatalog(): Promise<AgentCatalogEntryVO[]> {
   const { agents, source } = await fetchRegistry();
@@ -165,6 +198,19 @@ export async function getAgentCatalog(): Promise<AgentCatalogEntryVO[]> {
     };
   });
 
+  const localBySlug = new Map(LOCAL_AGENT_ENTRIES.map((a) => [a.id, a]));
+  const localBridged: AgentCatalogEntryVO[] = MVP_LOCAL_BRIDGED_SLUGS.map((slug) => {
+    const entry = localBySlug.get(slug);
+    return {
+      id: slug,
+      name: MVP_DISPLAY_NAMES[slug] ?? slug,
+      description: entry?.description ?? "Spawned on the machine you connect.",
+      kind: "bridged" as const,
+      version: entry?.version ?? null,
+      source: "static",
+    };
+  });
+
   const buda: AgentCatalogEntryVO = {
     id: "buda",
     name: "Buda",
@@ -174,5 +220,5 @@ export async function getAgentCatalog(): Promise<AgentCatalogEntryVO[]> {
     source: "static",
   };
 
-  return [...bridged, buda];
+  return [...bridged, ...localBridged, buda];
 }

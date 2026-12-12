@@ -19,4 +19,11 @@ describe("resolveAgentDistribution", () => {
   it("fails closed (returns null) for a slug not in the pinned registry", () => {
     expect(resolveAgentDistribution("totally-made-up-slug")).toBeNull();
   });
+
+  it("resolves antigravity to its pathBinary command, not npx", () => {
+    expect(resolveAgentDistribution("antigravity")).toEqual({
+      command: "agy",
+      args: ["acp"],
+    });
+  });
 });

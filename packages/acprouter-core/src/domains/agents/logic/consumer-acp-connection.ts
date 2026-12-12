@@ -41,7 +41,15 @@
  * same "never falls back to auto-allow" contract — untouched.
  */
 
-import type { AgentSessionStreamEventVO } from "@acprouter/contract";
+import {
+  type AgentSessionStreamEventVO,
+  BeginChannelFilesInputSchema,
+  CHANNEL_FILE_METHODS,
+  ChannelFilesPromptBindingSchema,
+  ChannelFilesScopeSchema,
+  ReadChannelFileInputSchema,
+  WriteChannelFileInputSchema,
+} from "@acprouter/contract";
 import * as acp from "@agentclientprotocol/sdk";
 import { ORPCError } from "@orpc/server";
 import { and, eq, isNull } from "drizzle-orm";
@@ -55,15 +63,21 @@ import {
   resolveAcpDiagnosticConnectionId,
   runWithAcpDiagnosticConnection,
 } from "./acp-diagnostic-context";
+import { type ChannelFileMethod, relayChannelFileRequest } from "./channel-files-logic";
 import { resolveConsumerApiKeyId } from "./consumer-api-keys-logic";
 import { getSessionCapabilities } from "./session-capabilities-registry";
+import { getSessionChannelFiles } from "./session-channel-files-registry";
 import { registerSessionElicitationHandler } from "./session-elicitation-relay";
 import {
   getSessionHistoryManifest,
   listSessionEventPage,
   readSessionHistoryPage,
 } from "./session-events-logic";
-import { flushSessionEvents, resolveSessionPermission } from "./session-relay-registry";
+import {
+  flushSessionEvents,
+  isDiagnosticAgentMessageChunk,
+  resolveSessionPermission,
+} from "./session-relay-registry";
 import {
   cancelAgentTurn,
   loadAgentSession,
@@ -245,6 +259,15 @@ export function createConsumerAcpAgentApp(
     }
   }
 
+  const filesRequest = (method: ChannelFileMethod, params: { sessionId: string }) =>
+    withIdentity(async (db, identity) => {
+      await requireSession(db, identity, params.sessionId);
+      const result = await relayChannelFileRequest(db, identity.agentId, method, params);
+      await requireIdentity();
+      await requireSession(db, identity, params.sessionId);
+      return result;
+    });
+
   return acp
     .agent({ name: "acprouter" })
     .onRequest(acp.methods.agent.initialize, async (ctx) => {
@@ -294,6 +317,9 @@ export function createConsumerAcpAgentApp(
           modes: response.modes,
           _meta: {
             promptCapabilities: getSessionCapabilities(response.sessionId) ?? {},
+            ...(getSessionChannelFiles(response.sessionId)
+              ? { channelFiles: getSessionChannelFiles(response.sessionId) }
+              : {}),
           },
         };
       }),
@@ -346,6 +372,7 @@ export function createConsumerAcpAgentApp(
               await requireSession(db, identity, ctx.params.sessionId);
               for (const event of page.events) {
                 if (event.type !== "session_update") continue;
+                if (isDiagnosticAgentMessageChunk(event.update)) continue;
                 await ctx.client.notify(acp.methods.client.session.update, {
                   sessionId: ctx.params.sessionId,
                   update: event.update,
@@ -361,6 +388,9 @@ export function createConsumerAcpAgentApp(
           modes: response.modes,
           _meta: {
             promptCapabilities: getSessionCapabilities(ctx.params.sessionId) ?? {},
+            ...(getSessionChannelFiles(ctx.params.sessionId)
+              ? { channelFiles: getSessionChannelFiles(ctx.params.sessionId) }
+              : {}),
             ...(skipReplay
               ? {
                   acprouter: {
@@ -402,6 +432,21 @@ export function createConsumerAcpAgentApp(
           await requireSession(db, identity, params.sessionId);
           return result;
         }),
+    )
+    .onRequest(CHANNEL_FILE_METHODS.begin, BeginChannelFilesInputSchema, (ctx) =>
+      filesRequest(CHANNEL_FILE_METHODS.begin, ctx.params),
+    )
+    .onRequest(CHANNEL_FILE_METHODS.write, WriteChannelFileInputSchema, (ctx) =>
+      filesRequest(CHANNEL_FILE_METHODS.write, ctx.params),
+    )
+    .onRequest(CHANNEL_FILE_METHODS.commit, ChannelFilesScopeSchema, (ctx) =>
+      filesRequest(CHANNEL_FILE_METHODS.commit, ctx.params),
+    )
+    .onRequest(CHANNEL_FILE_METHODS.read, ReadChannelFileInputSchema, (ctx) =>
+      filesRequest(CHANNEL_FILE_METHODS.read, ctx.params),
+    )
+    .onRequest(CHANNEL_FILE_METHODS.release, ChannelFilesScopeSchema, (ctx) =>
+      filesRequest(CHANNEL_FILE_METHODS.release, ctx.params),
     )
     .onRequest(acp.methods.agent.session.setConfigOption, (ctx) =>
       withIdentity(async (db, identity) => {
@@ -486,6 +531,13 @@ export function createConsumerAcpAgentApp(
             sessionId: ctx.params.sessionId,
             text: "",
             prompt: ctx.params.prompt,
+            ...(ctx.params._meta?.channelFiles !== undefined
+              ? {
+                  channelFiles: ChannelFilesPromptBindingSchema.parse(
+                    ctx.params._meta.channelFiles,
+                  ),
+                }
+              : {}),
           })) {
             switch (event.type) {
               case "session_update":

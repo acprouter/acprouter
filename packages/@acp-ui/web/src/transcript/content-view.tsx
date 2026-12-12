@@ -58,7 +58,11 @@ export function AcpContentView({
   if (content.type === "image")
     return (
       <img
-        alt={typeof content._meta?.alt === "string" ? content._meta.alt : "Agent image"}
+        alt={
+          typeof content._meta?.alt === "string"
+            ? content._meta.alt
+            : (resourceLabels?.agentImage ?? "Agent image")
+        }
         src={`data:${content.mimeType};base64,${content.data}`}
         className="my-2 max-h-96 max-w-full rounded object-contain"
       />
@@ -67,7 +71,7 @@ export function AcpContentView({
     return (
       // biome-ignore lint/a11y/useMediaCaption: ACP audio blocks do not carry caption tracks.
       <audio
-        aria-label="Agent audio"
+        aria-label={resourceLabels?.agentAudio ?? "Agent audio"}
         src={`data:${content.mimeType};base64,${content.data}`}
         controls
         className="my-2 max-w-full"
@@ -126,7 +130,7 @@ export function AcpToolContentView({
           {content.oldText != null ? (
             <pre
               role="region"
-              aria-label="Previous content"
+              aria-label={resourceLabels?.previousContent ?? "Previous content"}
               className="max-h-80 overflow-auto whitespace-pre-wrap break-words bg-destructive/5 p-2 text-xs"
             >
               {content.oldText}
@@ -134,7 +138,7 @@ export function AcpToolContentView({
           ) : null}
           <pre
             role="region"
-            aria-label="Updated content"
+            aria-label={resourceLabels?.updatedContent ?? "Updated content"}
             className="max-h-80 overflow-auto whitespace-pre-wrap break-words bg-primary/5 p-2 text-xs"
           >
             {content.newText}
