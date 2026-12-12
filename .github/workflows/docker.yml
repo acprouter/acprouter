@@ -1,12 +1,21 @@
 # Builds the ACP Router image from apps/acprouter/Dockerfile and pushes
 # multi-arch (amd64 + arm64) to GHCR, on GitHub's official ubuntu-latest
 # runner. GHCR uses the built-in GITHUB_TOKEN. After publishing, it can dispatch
-# a downstream deploy workflow.
+# a downstream deploy workflow (deploy-bika `workflow_dispatch`).
 #
-# Optional, for the deploy dispatch: CR_PAT (a token that may dispatch to the
-# target repository), DEPLOY_REPOSITORY (the `owner/name` to dispatch to) and
-# DEPLOY_EVENT_TYPE (the `repository_dispatch` event type to send). If any is
-# unset, the dispatch step skips without failing the completed image build.
+# The deploy dispatch is authenticated by a short-lived GitHub App installation
+# token, never a long-lived PAT: GITHUB_TOKEN is scoped to this repository, so it
+# cannot dispatch to another one, and a PAT would be a human-owned credential
+# with far more access than "dispatch one deploy".
+#
+# Repository configuration for the dispatch:
+#   variable DISPATCH_APP_CLIENT_ID    App's Client ID (not secret)
+#   secret   DISPATCH_APP_PRIVATE_KEY  App's private key (.pem)
+#   secret   DEPLOY_REPOSITORY         Target `owner/name` (e.g. vikadata/ops-manager)
+# The App needs Repository permissions -> Actions: Read and write (nothing else)
+# and must be installed on the deploy repository only ("Only select repositories").
+# If the target or the App credentials are unset (e.g. in a fork), the dispatch is
+# skipped with a notice and the completed image build still succeeds.
 name: Docker
 
 on:
@@ -34,6 +43,10 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      # `owner/name` of the repository to dispatch the deploy to. Read through
+      # env so the step `if:` conditions below can check whether it is set.
+      DEPLOY_REPOSITORY: ${{ secrets.DEPLOY_REPOSITORY }}
     steps:
       - uses: actions/checkout@v4
 
@@ -108,38 +121,65 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Dispatch internal deploy
+      - name: Check deploy dispatch configuration
+        id: deploy-config
+        shell: bash
         env:
-          DEPLOY_TOKEN: ${{ secrets.CR_PAT }}
-          DEPLOY_REPOSITORY: ${{ secrets.DEPLOY_REPOSITORY }}
-          DEPLOY_EVENT_TYPE: ${{ secrets.DEPLOY_EVENT_TYPE }}
+          CLIENT_ID: ${{ vars.DISPATCH_APP_CLIENT_ID }}
+          PRIVATE_KEY: ${{ secrets.DISPATCH_APP_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "${DEPLOY_TOKEN:-}" ]; then
-            echo "CR_PAT is not configured; skipping deploy dispatch."
-            exit 0
-          fi
           if [ -z "${DEPLOY_REPOSITORY:-}" ]; then
-            echo "DEPLOY_REPOSITORY is not configured; skipping deploy dispatch."
+            echo "::notice::DEPLOY_REPOSITORY is not configured; skipping deploy dispatch."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ -z "${DEPLOY_EVENT_TYPE:-}" ]; then
-            echo "DEPLOY_EVENT_TYPE is not configured; skipping deploy dispatch."
+          if [ -z "${CLIENT_ID:-}" ] || [ -z "${PRIVATE_KEY:-}" ]; then
+            echo "::notice::DISPATCH_APP_CLIENT_ID / DISPATCH_APP_PRIVATE_KEY are not configured; skipping deploy dispatch."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          if [ "${DEPLOY_REPOSITORY}" != "${DEPLOY_REPOSITORY%%/*}/${DEPLOY_REPOSITORY##*/}" ] \
+            || [ -z "${DEPLOY_REPOSITORY%%/*}" ] || [ -z "${DEPLOY_REPOSITORY##*/}" ]; then
+            echo "::error::DEPLOY_REPOSITORY must be owner/name, got '${DEPLOY_REPOSITORY}'" >&2
+            exit 1
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "owner=${DEPLOY_REPOSITORY%%/*}" >> "$GITHUB_OUTPUT"
+          echo "name=${DEPLOY_REPOSITORY##*/}" >> "$GITHUB_OUTPUT"
 
-          version="${{ steps.version.outputs.version }}"
+      # A GitHub App installation token instead of a long-lived PAT: scoped to one
+      # repository and one permission (Actions: write, which workflow_dispatch needs),
+      # valid for at most one hour, and revoked by the action when the job finishes.
+      - name: Create deploy dispatch token (GitHub App)
+        id: deploy-token
+        if: steps.deploy-config.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.DISPATCH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DISPATCH_APP_PRIVATE_KEY }}
+          owner: ${{ steps.deploy-config.outputs.owner }}
+          repositories: ${{ steps.deploy-config.outputs.name }}
+          permission-actions: write
 
-          echo "Dispatching deploy for acprouter @ ${version}"
+      - name: Dispatch internal deploy
+        if: steps.deploy-config.outputs.enabled == 'true'
+        shell: bash
+        env:
+          DEPLOY_TOKEN: ${{ steps.deploy-token.outputs.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "Dispatching deploy-bika for acprouter @ ${VERSION}"
           PAYLOAD=$(jq -nc \
-            --arg semver "${version}" \
-            --arg event_type "${DEPLOY_EVENT_TYPE}" \
-            --arg image "ghcr.io/${{ github.repository_owner }}/acprouter:${version}" \
+            --arg semver "${VERSION}" \
+            --arg image "ghcr.io/${{ github.repository_owner }}/acprouter:${VERSION}" \
             --arg arch "$(uname -m)" \
-            '{event_type:$event_type,client_payload:{SEMVER_FULL:$semver,edition:"acprouter",app:"acprouter",containerName:"acprouter",image:$image,arch:$arch}}')
-          curl --fail -sS -X POST "https://api.github.com/repos/${DEPLOY_REPOSITORY}/dispatches" \
-            -H "Authorization: token ${DEPLOY_TOKEN}" \
-            -H "Accept: application/vnd.github.everest-preview+json" \
+            '{ref:"development",inputs:{SEMVER_FULL:$semver,edition:"acprouter",app:"acprouter",containerName:"acprouter",image:$image,arch:$arch}}')
+          curl --fail-with-body -sS -X POST "https://api.github.com/repos/${DEPLOY_REPOSITORY}/actions/workflows/deploy-bika.yaml/dispatches" \
+            -H "Authorization: Bearer ${DEPLOY_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
             -H "Content-Type: application/json" \
             --data "${PAYLOAD}"
           echo "Deploy dispatch sent."
