@@ -152,9 +152,17 @@ jobs:
           # dispatch target is one setting and owner/name is never repeated.
           repo_path="${DEPLOY_API_ENDPOINT#*/repos/}"
           repo_path="${repo_path%%/actions/workflows/*}"
+          owner="${repo_path%%/*}"
+          repo_name="${repo_path##*/}"
+          # The App action is given these as `owner` / `repositories`, and GitHub echoes
+          # an action's `with:` block into this (public) job log. They are carved out of
+          # the endpoint secret, so mask them the moment they exist: from here on they
+          # render as `***` everywhere in the log, inputs included.
+          printf '::add-mask::%s\n' "${owner}" "${repo_name}"
+          echo "derived dispatch target: ${owner}/${repo_name}"
           echo "enabled=true" >> "$GITHUB_OUTPUT"
-          echo "owner=${repo_path%%/*}" >> "$GITHUB_OUTPUT"
-          echo "name=${repo_path##*/}" >> "$GITHUB_OUTPUT"
+          echo "owner=${owner}" >> "$GITHUB_OUTPUT"
+          echo "name=${repo_name}" >> "$GITHUB_OUTPUT"
 
       # A GitHub App installation token instead of a long-lived PAT: scoped to one
       # repository and one permission (Actions: write, which workflow_dispatch needs),
