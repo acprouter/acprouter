@@ -9,6 +9,7 @@ import {
   acprouterConsumerApiKeys,
   acprouterEnrollmentCompletions,
   acprouterEnrollmentTokens,
+  acprouterGrantConsumerKeys,
   acprouterMachineBridgeCredentials,
   acprouterMachines,
   acprouterRouterEnrollmentGrants,
@@ -45,7 +46,9 @@ function generateRawConsumerKey(): string {
   return `ack_${randomBytes(24).toString("hex")}`;
 }
 
-function toConsumerApiKeyVO(row: typeof acprouterConsumerApiKeys.$inferSelect): ConsumerApiKeyVO {
+export function toConsumerApiKeyVO(
+  row: typeof acprouterConsumerApiKeys.$inferSelect,
+): ConsumerApiKeyVO {
   return {
     id: row.id,
     agentId: row.agentId,
@@ -179,6 +182,16 @@ export async function revokeConsumerApiKey(db: Database, id: string): Promise<{ 
         and(
           eq(acprouterEnrollmentCompletions.consumerKeyId, id),
           isNull(acprouterEnrollmentCompletions.revokedAt),
+        ),
+      );
+    // Same for a one-click grant attachment: tombstone it with its key.
+    await db
+      .update(acprouterGrantConsumerKeys)
+      .set({ revokedAt: new Date() })
+      .where(
+        and(
+          eq(acprouterGrantConsumerKeys.consumerKeyId, id),
+          isNull(acprouterGrantConsumerKeys.revokedAt),
         ),
       );
     closeConsumerAcpConnection(id, "Consumer API key revoked");
@@ -557,7 +570,7 @@ export async function registerConsumerKeyHash(
   };
 }
 
-function buildConsumerConnectionUrl(serverOrigin: string, agentId: string): string {
+export function buildConsumerConnectionUrl(serverOrigin: string, agentId: string): string {
   const wsOrigin = serverOrigin.replace(/^http/, "ws");
   return `${wsOrigin}/api/acp?agentId=${agentId}`;
 }

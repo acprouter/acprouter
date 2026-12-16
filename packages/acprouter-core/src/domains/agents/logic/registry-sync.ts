@@ -150,7 +150,7 @@ export function resolvePinnedDistribution(registrySlug: string): RegistryDistrib
 }
 
 /** The MVP's bridged catalog entries resolved against the real upstream registry (spec §9 Phase 1). */
-const MVP_BRIDGED_SLUGS = ["claude-acp", "codex-acp"] as const;
+const MVP_BRIDGED_SLUGS = ["claude-acp", "codex-acp", "codebuddy-code"] as const;
 
 /** Bridged catalog entries sourced from `LOCAL_AGENT_ENTRIES` instead of the upstream registry. */
 const MVP_LOCAL_BRIDGED_SLUGS = ["antigravity"] as const;
@@ -159,6 +159,7 @@ const MVP_DISPLAY_NAMES: Record<string, string> = {
   "claude-acp": "Claude Code",
   "codex-acp": "Codex",
   antigravity: "Antigravity",
+  "codebuddy-code": "CodeBuddy Code",
 };
 
 /**
@@ -166,7 +167,7 @@ const MVP_DISPLAY_NAMES: Record<string, string> = {
  * `agents-logic.ts`'s `initialize`-`_meta` upsert (task #10), which needs a
  * human label right when a machine reports in and can't afford
  * `getAgentCatalog`'s network fetch (or its fallback latency) on that path.
- * Falls back to the raw slug for anything outside the MVP's two bridged
+ * Falls back to the raw slug for anything outside the bridged
  * entries rather than throwing — an unrecognized slug is still worth
  * recording with *some* label.
  */

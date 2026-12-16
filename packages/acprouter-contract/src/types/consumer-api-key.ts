@@ -121,3 +121,40 @@ export const RevokeEnrollmentDeviceOutputSchema = z.discriminatedUnion("outcome"
   z.object({ outcome: z.literal("not_found") }),
 ]);
 export type RevokeEnrollmentDeviceOutput = z.infer<typeof RevokeEnrollmentDeviceOutputSchema>;
+
+const ConsumerKeyHashSchema = z
+  .string()
+  .regex(/^[0-9a-f]{64}$/, "consumerKeyHash must be a lowercase hex-encoded SHA-256 digest");
+
+/**
+ * One-click connect: attach a caller-generated consumer key hash to an agent
+ * that is already bridged and connected in the grant's Router space, instead
+ * of pairing a new machine. `preferredSlugs` is an ordered allowlist (most
+ * preferred first); omitted means any agent, newest online first.
+ */
+export const AttachGrantConsumerKeyInputSchema = z.object({
+  consumerKeyHash: ConsumerKeyHashSchema,
+  preferredSlugs: z.array(z.string().min(1).max(100)).max(10).optional(),
+});
+export type AttachGrantConsumerKeyInput = z.infer<typeof AttachGrantConsumerKeyInputSchema>;
+
+export const AttachGrantConsumerKeyOutputSchema = z.discriminatedUnion("outcome", [
+  z.object({
+    outcome: z.literal("attached"),
+    key: ConsumerApiKeyVOSchema,
+    agentId: z.string(),
+    registrySlug: z.string().nullable(),
+    agentLabel: z.string(),
+    machineId: z.string().nullable(),
+    machineLabel: z.string().nullable(),
+    connectionUrl: z.string(),
+  }),
+  z.object({ outcome: z.literal("no_online_agent") }),
+]);
+export type AttachGrantConsumerKeyOutput = z.infer<typeof AttachGrantConsumerKeyOutputSchema>;
+
+/** Revokes one grant-attached key by its hash; the grant and its other keys stay. */
+export const RevokeGrantConsumerKeyInputSchema = z.object({
+  consumerKeyHash: ConsumerKeyHashSchema,
+});
+export type RevokeGrantConsumerKeyInput = z.infer<typeof RevokeGrantConsumerKeyInputSchema>;
