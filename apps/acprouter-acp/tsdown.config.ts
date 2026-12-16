@@ -14,6 +14,6 @@ export default defineConfig({
   clean: true,
   dts: false,
   // package.json's bin script expects `dist/cli.js` — tsdown's default with
-  // platform: "node" resolves to `.mjs` instead (established gotcha, PR #6548).
+  // platform: "node" resolves to `.mjs` instead (explicitly keep the executable extension).
   outExtensions: () => ({ js: ".js" }),
 });

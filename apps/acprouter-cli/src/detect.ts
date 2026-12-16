@@ -9,7 +9,7 @@ export interface DetectionResult {
 }
 
 /**
- * The MVP's two bridged agents (spec §9 Phase 1) — mapped to the underlying
+ * The bridged agents — mapped to the underlying
  * CLI the ACP adapter wraps. This is deliberately NOT a registry fetch: the
  * CLI stays a focused, fast-starting package (spec §6.1), and detection only
  * needs to know what binary to look for, not the adapter's pinned
@@ -21,6 +21,7 @@ const DETECTORS: Record<string, { binary: string; versionArgs: string[] }> = {
   "claude-acp": { binary: "claude", versionArgs: ["--version"] },
   "codex-acp": { binary: "codex", versionArgs: ["--version"] },
   antigravity: { binary: "agy", versionArgs: ["--version"] },
+  "codebuddy-code": { binary: "codebuddy", versionArgs: ["--version"] },
 };
 
 export const KNOWN_AGENT_SLUGS = Object.keys(DETECTORS);

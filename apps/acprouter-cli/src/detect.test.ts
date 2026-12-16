@@ -54,6 +54,18 @@ describe("detectAgent", () => {
     }
   });
 
+  it("recognizes CodeBuddy Code as a bridged agent", () => {
+    const result = detectAgent("codebuddy-code");
+    expect(result.slug).toBe("codebuddy-code");
+    if (result.installed) {
+      expect(typeof result.version).toBe("string");
+      expect(result.reason).toBeNull();
+    } else {
+      expect(result.version).toBeNull();
+      expect(typeof result.reason).toBe("string");
+    }
+  });
+
   it("never throws for any known slug, regardless of what's actually installed", () => {
     for (const slug of KNOWN_AGENT_SLUGS) {
       expect(() => detectAgent(slug)).not.toThrow();
