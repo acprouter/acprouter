@@ -66,6 +66,8 @@ jobs:
       # up a real, disposable PGLite instance per test file) or pure unit
       # tests — no external services, no secrets needed.
       - run: pnpm ${{ env.CHECK_FILTER }} --if-present run test
+      - name: Verify installed CLI package
+        run: pnpm --filter @acprouter/cli verify:package
 
   ci-ok:
     name: ci-ok

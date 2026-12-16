@@ -1,13 +1,14 @@
 # ACP Router
 
-ACP Router is a server with a public address that your local AI coding agents (Claude Code, Codex) dial
-*out* to — so a laptop with no public IP and no open ports becomes something the browser, your team, or
+ACP Router is a server with a public address that your local AI coding agents (Claude Code, Codex, and
+CodeBuddy Code / WorkBuddy) dial *out* to — so a laptop with no public IP and no open ports becomes
+something the browser, your team, or
 another product can reach and drive over [ACP](https://agentclientprotocol.com).
 
 ## This app has no login — read this before you deploy it anywhere
 
 **The OSS edition ships with no authentication or user accounts, on purpose** (spec §8.1 — the same call
-`apps/busabase` makes). That is a *safe* choice on `localhost`, because nothing outside your own machine can
+Busabase's own self-hosted edition makes). That is a *safe* choice on `localhost`, because nothing outside your own machine can
 reach it. It stops being safe the moment this app is reachable from anywhere else: **anyone who can reach a
 Router with no front door can enrol machines against it and drive whatever agents are already connected.**
 
@@ -47,7 +48,7 @@ directly on the dashboard; there's no login screen, because there is no login in
 
 ## Connecting an agent
 
-Sidebar → **Agents** → **Add** → *Claude Code* or *Codex*. The dialog shows a one-line command:
+Sidebar → **Agents** → **Add** → *Claude Code*, *Codex*, or *CodeBuddy Code*. The dialog shows a one-line command:
 
 ```bash
 npx @acprouter/cli connect --server http://<router> --token <one-time>
