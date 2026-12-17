@@ -1,7 +1,7 @@
 {
   "name": "@acprouter/cli",
   "description": "ACP Router local bridge — dials out to a Router and puts this machine's agents on the network.",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "private": false,
   "license": "MIT",
   "publishConfig": {
@@ -39,6 +39,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
+    "cli": "./bin/acprouter.mjs",
     "acprouter": "./bin/acprouter.mjs",
     "acprouter-codex-app-server": "./bin/codex-app-server.mjs"
   },
