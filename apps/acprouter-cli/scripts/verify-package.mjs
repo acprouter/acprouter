@@ -17,6 +17,7 @@ import spawn from "cross-spawn";
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(import.meta.url);
 const scratch = mkdtempSync(path.join(tmpdir(), "acprouter-package-"));
+const npxScratch = mkdtempSync(path.join(tmpdir(), "acprouter-npx-"));
 
 function run(command, args, options = {}) {
   const result = spawn.sync(command, args, {
@@ -104,6 +105,26 @@ void [createBridgeAgentApp(deps), startBridgeConnection, config, handle, proxyCo
     "--project",
     path.join(scratch, "tsconfig.json"),
   ]);
+  // Exercise npm's default executable selection, which direct node calls bypass.
+  // A separate cache makes this a check of the packed release, not a cached CLI.
+  const npxOptions = {
+    cwd: npxScratch,
+    env: { ...process.env, npm_config_cache: path.join(npxScratch, "npm-cache") },
+  };
+  const packedCli = ["--yes", `file:${path.join(scratch, tarball)}`];
+  assert.equal(run("npx", [...packedCli, "--version"], npxOptions).trim(), installed.version);
+  assert.match(run("npx", [...packedCli, "--help"], npxOptions), /Usage:/);
+  assert.match(run("npx", [...packedCli, "connect", "--help"], npxOptions), /--token/);
+  assert.equal(
+    JSON.parse(
+      run(
+        "npx",
+        [...packedCli, "stop", "--json", "--home", path.join(scratch, "bridge-home")],
+        npxOptions,
+      ),
+    ).action,
+    "not_running",
+  );
   const cli = path.join(installedRoot, "bin/acprouter.mjs");
   assert.match(run(process.execPath, [cli, "--help"]), /Usage:/);
   assert.equal(run(process.execPath, [cli, "--version"]).trim(), installed.version);
@@ -118,8 +139,9 @@ void [createBridgeAgentApp(deps), startBridgeConnection, config, handle, proxyCo
     "proxy-ok",
   );
   console.log(
-    "PASS: installed tarball exports, TypeScript declarations, CLI commands and executable Codex proxy",
+    "PASS: installed tarball exports, TypeScript declarations, npx commands and executable Codex proxy",
   );
 } finally {
   rmSync(scratch, { recursive: true, force: true });
+  rmSync(npxScratch, { recursive: true, force: true });
 }
