@@ -93,7 +93,7 @@ describe("streamFromWebSocket + AcpServer over a dialled-out socket", () => {
     // AGENT role via AcpServer — direction of the handshake and ACP role are
     // independent (spec §5.4). `accept()` runs in the same tick as socket
     // construction, no `await` in between: this is the exact WS-upgrade
-    // timing bug buda's own ACP server hit in PR #6155 (spec §5.4b) — a raw
+    // timing bug Buda's own ACP server hit (spec §5.4b) — a raw
     // `ws` frame receiver starts emitting the moment the socket opens, and a
     // frame that arrives before a listener is attached is DROPPED, not
     // queued. `initialize` is the first thing the Router sends, so a one-tick

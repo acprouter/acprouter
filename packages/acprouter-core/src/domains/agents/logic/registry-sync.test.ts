@@ -18,10 +18,11 @@ describe("registry-sync", () => {
     );
     const { agents, source } = await fetchRegistry();
     expect(source).toBe("pinned");
-    // The pinned snapshot must actually contain what the MVP resolves against —
+    // The pinned snapshot must actually contain what the catalog resolves against —
     // an empty or wrong fallback would silently degrade the catalog to defaults.
     expect(agents.some((a) => a.id === "claude-acp")).toBe(true);
     expect(agents.some((a) => a.id === "codex-acp")).toBe(true);
+    expect(agents.some((a) => a.id === "codebuddy-code")).toBe(true);
   });
 
   it("falls back to the pinned snapshot when the live registry returns a non-2xx status", async () => {
@@ -42,15 +43,16 @@ describe("registry-sync", () => {
     expect(source).toBe("pinned");
     expect(byId.has("claude-acp")).toBe(true);
     expect(byId.has("codex-acp")).toBe(true);
+    expect(byId.has("codebuddy-code")).toBe(true);
   });
 
-  it("getAgentCatalog resolves the two upstream bridged MVP entries plus the local Antigravity and static Buda entries, never empty", async () => {
+  it("getAgentCatalog resolves the upstream bridged entries plus local Antigravity and static Buda entries, never empty", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(() => Promise.reject(new Error("network down"))),
     );
     const catalog = await getAgentCatalog();
-    expect(catalog).toHaveLength(4);
+    expect(catalog).toHaveLength(5);
 
     const claude = catalog.find((e) => e.id === "claude-acp");
     expect(claude).toMatchObject({ kind: "bridged", source: "pinned" });
@@ -65,6 +67,13 @@ describe("registry-sync", () => {
     // locally rather than "pinned" (which would wrongly imply an upstream mirror).
     const antigravity = catalog.find((e) => e.id === "antigravity");
     expect(antigravity).toMatchObject({ kind: "bridged", source: "static", name: "Antigravity" });
+    const codebuddy = catalog.find((e) => e.id === "codebuddy-code");
+    expect(codebuddy).toMatchObject({
+      kind: "bridged",
+      name: "CodeBuddy Code",
+      source: "pinned",
+      version: "2.191.0",
+    });
 
     const buda = catalog.find((e) => e.id === "buda");
     expect(buda).toMatchObject({ kind: "remote-acp", source: "static", version: null });

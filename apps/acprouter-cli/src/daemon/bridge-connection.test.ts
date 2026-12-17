@@ -1,14 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import { computeReconnectDelay, nextBackoffMs } from "./bridge-connection";
 
-const wsConstructorCalls = vi.hoisted(() => [] as Array<{ url: string; options: unknown }>);
+const wsConstructorCalls = vi.hoisted(
+  () => [] as Array<{ url: string; options: unknown; socket: import("node:events").EventEmitter }>,
+);
 
 vi.mock("ws", async () => {
   const { EventEmitter } = await import("node:events");
   class FakeWebSocket extends EventEmitter {
     constructor(url: string, options?: unknown) {
       super();
-      wsConstructorCalls.push({ url, options });
+      wsConstructorCalls.push({ url, options, socket: this });
     }
     close() {
       this.emit("close", 1000, Buffer.from(""));
@@ -109,5 +111,91 @@ describe("startBridgeConnection — task #6.4 credential-as-header, never in the
     expect(wsConstructorCalls[0].options).toBeUndefined();
 
     await handle.stop();
+  });
+
+  it("dials an overridden URL with overridden headers when the host supplies them", async () => {
+    wsConstructorCalls.length = 0;
+    const { startBridgeConnection } = await import("./bridge-connection");
+
+    const handle = startBridgeConnection(
+      {
+        server: "https://router.example.test",
+        machineId: "ignored",
+        dir: "/work",
+        intendedAgentSlug: null,
+        bridgeCredential: "not-used",
+        url: "wss://buda.example.test/api/connectors/acp-bridge?connectorId=cnr_1",
+        headers: { "X-Buda-Connector-Id": "cnr_1" },
+      },
+      () => {},
+    );
+
+    expect(wsConstructorCalls).toHaveLength(1);
+    expect(wsConstructorCalls[0].url).toBe(
+      "wss://buda.example.test/api/connectors/acp-bridge?connectorId=cnr_1",
+    );
+    expect(wsConstructorCalls[0].options).toEqual({ headers: { "X-Buda-Connector-Id": "cnr_1" } });
+
+    await handle.stop();
+  });
+});
+
+describe("startBridgeConnection — host-controlled suspension", () => {
+  const config = {
+    server: "https://router.example.test",
+    machineId: "machine_1",
+    dir: "/work",
+    intendedAgentSlug: null,
+  };
+  const revoked = (code: number) => code !== 4003;
+
+  it("stops redialing when the host closes with a code it should not retry, until resumed", async () => {
+    vi.useFakeTimers();
+    try {
+      wsConstructorCalls.length = 0;
+      const lines: string[] = [];
+      const { startBridgeConnection } = await import("./bridge-connection");
+      const handle = startBridgeConnection({ ...config, shouldReconnect: revoked }, (line) =>
+        lines.push(line),
+      );
+      wsConstructorCalls[0].socket.emit("close", 4003, Buffer.from("Connector access revoked"));
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(wsConstructorCalls).toHaveLength(1);
+      expect(lines.at(-1)).toBe(
+        "bridge closed by server (4003 Connector access revoked); waiting to resume",
+      );
+
+      handle.resume();
+      expect(wsConstructorCalls).toHaveLength(2);
+      handle.resume(); // not suspended any more: no extra dial
+      expect(wsConstructorCalls).toHaveLength(2);
+      await handle.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps retrying other close codes, and every code when the host gives no policy", async () => {
+    vi.useFakeTimers();
+    try {
+      wsConstructorCalls.length = 0;
+      const { startBridgeConnection } = await import("./bridge-connection");
+      const withPolicy = startBridgeConnection({ ...config, shouldReconnect: revoked }, () => {});
+      wsConstructorCalls[0].socket.emit("close", 1006, Buffer.from(""));
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(wsConstructorCalls).toHaveLength(2);
+      await withPolicy.stop();
+
+      wsConstructorCalls.length = 0;
+      const noPolicy = startBridgeConnection(config, () => {});
+      wsConstructorCalls[0].socket.emit("close", 4003, Buffer.from(""));
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(wsConstructorCalls).toHaveLength(2);
+      noPolicy.resume(); // never suspended: no-op
+      expect(wsConstructorCalls).toHaveLength(2);
+      await noPolicy.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

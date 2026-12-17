@@ -16,6 +16,13 @@ describe("resolveAgentDistribution", () => {
     });
   });
 
+  it("resolves codebuddy-code to the official CodeBuddy ACP package", () => {
+    expect(resolveAgentDistribution("codebuddy-code")).toEqual({
+      command: "npx",
+      args: ["-y", "@tencent-ai/codebuddy-code@2.191.0", "--acp"],
+    });
+  });
+
   it("fails closed (returns null) for a slug not in the pinned registry", () => {
     expect(resolveAgentDistribution("totally-made-up-slug")).toBeNull();
   });

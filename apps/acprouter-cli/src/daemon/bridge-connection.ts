@@ -46,6 +46,8 @@ export interface BridgeConnectionHandle {
   stop(): Promise<void>;
   /** Whether the ACP handshake is currently attached to a live socket — diagnostic only, read by `runner.ts`'s heartbeat writer. */
   isConnected(): boolean;
+  /** Redials a bridge that `shouldReconnect` suspended. No-op otherwise. */
+  resume(): void;
 }
 
 export interface BridgeConnectionConfig {
@@ -57,6 +59,20 @@ export interface BridgeConnectionConfig {
   authStatus?: AuthStatus | null;
   /** Sent as an `Authorization: Bearer` header on the WS upgrade (task #6.4) — never appended to `url`. */
   bridgeCredential?: string;
+  /**
+   * Full bridge WebSocket URL, replacing the `<server>/api/machines/bridge?machineId=`
+   * default. Lets a host other than ACP Router (Buda Connector dialing Buda's
+   * embedded bridge endpoint) reuse this exact connection loop.
+   */
+  url?: string;
+  /** Upgrade headers, replacing the default derived from `bridgeCredential`. */
+  headers?: Record<string, string>;
+  /**
+   * Returning false for a server close code suspends the bridge instead of
+   * redialing (e.g. the host revoked this machine) until `resume()` is called.
+   * Omitted: every close is retried, as before.
+   */
+  shouldReconnect?: (closeCode: number) => boolean;
 }
 
 /**
@@ -77,8 +93,8 @@ export function startBridgeConnection(
   config: BridgeConnectionConfig,
   log: (line: string) => void,
 ): BridgeConnectionHandle {
-  const url = toBridgeWebSocketUrl(config.server, config.machineId);
-  const headers = toBridgeWebSocketHeaders(config.bridgeCredential);
+  const url = config.url ?? toBridgeWebSocketUrl(config.server, config.machineId);
+  const headers = config.headers ?? toBridgeWebSocketHeaders(config.bridgeCredential);
   const bridgeAgent = createBridgeAgentApp({
     dir: config.dir,
     registrySlug: config.intendedAgentSlug,
@@ -88,6 +104,7 @@ export function startBridgeConnection(
   const agentApp = bridgeAgent.app;
 
   let stopped = false;
+  let suspended = false;
   let backoffMs = INITIAL_BACKOFF_MS;
   let currentSocket: WebSocket | null = null;
   let connectionAttached = false;
@@ -102,7 +119,7 @@ export function startBridgeConnection(
    * the Router itself is a lost cause).
    */
   const scheduleReconnect = (reason: string, hadOpenConnection: boolean) => {
-    if (stopped) return;
+    if (stopped || suspended) return;
     const delay = computeReconnectDelay(hadOpenConnection, backoffMs);
     backoffMs = nextBackoffMs(hadOpenConnection, backoffMs);
     log(`bridge disconnected (${reason}); reconnecting in ${delay}ms`);
@@ -154,6 +171,14 @@ export function startBridgeConnection(
     socket.once("close", (code, reasonBuf) => {
       if (currentSocket !== socket) return; // superseded by a newer attempt already
       currentSocket = null;
+      // Registered before the ACP stream's own close listener, so this runs
+      // before `connection.closed` settles and its reconnect sees `suspended`.
+      if (config.shouldReconnect && !config.shouldReconnect(code)) {
+        suspended = true;
+        const reason = reasonBuf.toString("utf8");
+        log(`bridge closed by server (${code}${reason ? ` ${reason}` : ""}); waiting to resume`);
+        return;
+      }
       if (!connectionAttached) {
         // Closed before the ACP layer ever attached (connection refused, DNS
         // failure, TLS error, or the Router rejected us pre-handshake) — the
@@ -178,6 +203,13 @@ export function startBridgeConnection(
         socket.once("close", () => resolve());
         socket.close(1000, "bridge shutting down");
       });
+    },
+    resume() {
+      if (stopped || !suspended) return;
+      suspended = false;
+      backoffMs = INITIAL_BACKOFF_MS;
+      log("bridge resuming");
+      connect();
     },
     isConnected() {
       return connectionAttached;

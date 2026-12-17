@@ -72,6 +72,7 @@ jobs:
           pnpm build
           test -f dist/cli.js
           node dist/cli.js --help
+          pnpm verify:package
 
       - name: Build and test @acprouter/acp
         working-directory: apps/acprouter-acp

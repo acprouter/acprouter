@@ -50,6 +50,10 @@ export {
   ActivateEnrollmentCompletionInputSchema,
   type ActivateEnrollmentCompletionOutput,
   ActivateEnrollmentCompletionOutputSchema,
+  type AttachGrantConsumerKeyInput,
+  AttachGrantConsumerKeyInputSchema,
+  type AttachGrantConsumerKeyOutput,
+  AttachGrantConsumerKeyOutputSchema,
   type ConsumerApiKeyVO,
   ConsumerApiKeyVOSchema,
   type ListConsumerApiKeysInput,
@@ -70,6 +74,8 @@ export {
   RevokeEnrollmentDeviceInputSchema,
   type RevokeEnrollmentDeviceOutput,
   RevokeEnrollmentDeviceOutputSchema,
+  type RevokeGrantConsumerKeyInput,
+  RevokeGrantConsumerKeyInputSchema,
 } from "./types/consumer-api-key";
 export {
   type MachineStatus,

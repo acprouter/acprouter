@@ -12,8 +12,9 @@
  * revoking one must never touch a sibling grant's rows):
  *
  * 1. Revoke every live consumer API key reachable from this grant — via the
- *    `acprouterEnrollmentCompletions.grantId` join (that table is what
- *    actually ties a consumer key back to a grant; `acprouterConsumerApiKeys`
+ *    `acprouterEnrollmentCompletions.grantId` and
+ *    `acprouterGrantConsumerKeys.grantId` joins (those tables are what
+ *    actually tie a consumer key back to a grant; `acprouterConsumerApiKeys`
  *    itself is agent-scoped, not grant-scoped, by design) — and best-effort
  *    close any live ACP connection authenticated by that key (Codex interim
  *    review blocker 2), via `consumer-acp-registry.ts`. This step updates the
@@ -40,6 +41,7 @@ import {
   acprouterConsumerApiKeys,
   acprouterEnrollmentCompletions,
   acprouterEnrollmentTokens,
+  acprouterGrantConsumerKeys,
   acprouterMachineBridgeCredentials,
   acprouterMachines,
 } from "../../../db/schema";
@@ -54,6 +56,21 @@ export const revokeRouterEnrollmentGrantCascadeCore = async (
     .select({ consumerKeyId: acprouterEnrollmentCompletions.consumerKeyId })
     .from(acprouterEnrollmentCompletions)
     .where(eq(acprouterEnrollmentCompletions.grantId, grantId));
+  // Keys the grant attached to agents that were already bridged (one-click
+  // connect) die with the grant exactly like keys from its own enrollments.
+  const attached = await db
+    .select({ consumerKeyId: acprouterGrantConsumerKeys.consumerKeyId })
+    .from(acprouterGrantConsumerKeys)
+    .where(eq(acprouterGrantConsumerKeys.grantId, grantId));
+  await db
+    .update(acprouterGrantConsumerKeys)
+    .set({ revokedAt: new Date() })
+    .where(
+      and(
+        eq(acprouterGrantConsumerKeys.grantId, grantId),
+        isNull(acprouterGrantConsumerKeys.revokedAt),
+      ),
+    );
   await db
     .update(acprouterEnrollmentCompletions)
     .set({ revokedAt: new Date() })
@@ -63,7 +80,7 @@ export const revokeRouterEnrollmentGrantCascadeCore = async (
         isNull(acprouterEnrollmentCompletions.revokedAt),
       ),
     );
-  for (const completion of completions) {
+  for (const completion of [...completions, ...attached]) {
     await db
       .update(acprouterConsumerApiKeys)
       .set({ revokedAt: new Date() })

@@ -11,7 +11,8 @@ export interface SpawnSpec {
  * place that turns a slug into an actual `command`/`args` pair, by looking
  * it up in the CLI's own pinned registry copy and nowhere else. `npx` is the
  * most common distribution kind; both of the upstream-registry bridged
- * catalog entries (`claude-acp`, `codex-acp`, per `detect.ts`) ship one.
+ * catalog entries (`claude-acp`, `codex-acp`, and `codebuddy-code`, per
+ * `detect.ts`) ship one.
  * `-y` avoids `npx` blocking on an interactive "ok to install" prompt, which
  * would otherwise hang a detached daemon process with no terminal to answer
  * it. `pathBinary` is for agents with no npm package or downloadable archive

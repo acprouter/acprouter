@@ -50,6 +50,12 @@ export {
   revokeConsumerApiKey,
   validateConsumerApiKey,
 } from "./domains/agents/logic/consumer-api-keys-logic";
+export {
+  type AttachGrantConsumerKeyParams,
+  type AttachGrantConsumerKeyResult,
+  attachGrantConsumerKey,
+  revokeGrantConsumerKey,
+} from "./domains/agents/logic/grant-consumer-keys-logic";
 export { revokeRouterEnrollmentGrantCascadeCore } from "./domains/agents/logic/grant-revocation-cascade-core";
 export {
   acceptMachineBridgeConnection,
