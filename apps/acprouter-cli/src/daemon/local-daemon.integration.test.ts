@@ -1,12 +1,12 @@
 import type { ChildProcessByStdio } from "node:child_process";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { configFilePath, heartbeatFilePath, pidFilePath } from "../config";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { configFilePath, heartbeatFilePath, pidFilePath, writeDeviceConfig } from "../config";
 
 /**
  * Exercises the real CLI as a subprocess against a scratch home directory —
@@ -137,6 +137,43 @@ describe("acprouter-cli daemon lifecycle", () => {
     expect(secondResult.action).toBe("already_running");
     expect(secondResult.pid).toBe(firstPid);
   });
+
+  it("can stop a foreground bridge from another terminal", async () => {
+    writeDeviceConfig(home, {
+      server: fakeRouter.url,
+      machineId: "existing",
+      dir: home,
+      intendedAgentSlug: null,
+      connectedAt: new Date().toISOString(),
+    });
+    const foreground = spawn(
+      process.execPath,
+      [TSX_BIN, CLI_ENTRY, "start", "--foreground", "--home", home],
+      { stdio: "ignore" },
+    );
+    let pid: number | undefined;
+    try {
+      await vi.waitFor(() => expect(existsSync(heartbeatFilePath(home))).toBe(true), {
+        timeout: 5000,
+      });
+      pid = JSON.parse(readFileSync(pidFilePath(home), "utf8")).pid;
+      const stopped = runCli(["stop", "--timeout", "2"], home);
+      expect(stopped.status).toBe(0);
+      expect(readJson(stopped.stdout)).toEqual({ action: "stopped", pid });
+      await vi.waitFor(() => expect(foreground.exitCode).toBe(0));
+    } finally {
+      if (foreground.exitCode === null) {
+        if (pid) {
+          try {
+            process.kill(pid, "SIGTERM");
+          } catch {
+            // Already exited.
+          }
+        }
+        foreground.kill();
+      }
+    }
+  }, 15_000);
 
   it("stop cleans up the PID file, and status afterwards reads stopped", () => {
     runCli(["connect", "--server", fakeRouter.url, "--token", "tok_test"], home);

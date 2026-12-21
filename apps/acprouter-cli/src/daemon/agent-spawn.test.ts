@@ -3,7 +3,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { closeSpawnedAgent, type SpawnedAgent, spawnAndInitializeAgent } from "./agent-spawn";
+import {
+  closeSpawnedAgent,
+  getAgentSpawnOptions,
+  type SpawnedAgent,
+  spawnAndInitializeAgent,
+} from "./agent-spawn";
 
 const fixture = fileURLToPath(new URL("./__fixtures__/fake-codex-app-server.mjs", import.meta.url));
 const children: SpawnedAgent[] = [];
@@ -12,6 +17,14 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 describe("native Codex stop proxy launch ownership", () => {
+  it("hides the console created by Windows command shims", () => {
+    expect(getAgentSpawnOptions("C:\\workspace")).toEqual({
+      cwd: "C:\\workspace",
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+  });
+
   it.skipIf(process.platform !== "win32")(
     "terminates the agent behind a Windows command shim",
     async () => {

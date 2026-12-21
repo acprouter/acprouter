@@ -3,12 +3,19 @@ import { createInterface } from "node:readline/promises";
 import {
   type AuthStatus,
   formatAuthStatus,
+  hasEnrollment,
   readDeviceConfig,
   resolveAcprouterHome,
   writeDeviceConfig,
 } from "../config";
 import { probeAgentAuth } from "../daemon/auth-probe";
-import { resolveLocalDaemonState, startDetached, startForeground } from "../daemon/local-daemon";
+import {
+  resolveLocalDaemonState,
+  startDetached,
+  startForeground,
+  stopDaemon,
+} from "../daemon/local-daemon";
+import { readPersistentServiceStatus, startPersistentService } from "../daemon/service-manager";
 import { detectAgent } from "../detect";
 import { printError, printResult } from "../output";
 import { RedeemError, redeemEnrollmentToken } from "../redeem";
@@ -40,6 +47,47 @@ async function promptConfirm(question: string): Promise<boolean> {
   } finally {
     rl.close();
   }
+}
+
+/** Only resume a saved identity. Enrollment options belong to connect. */
+export async function runStart(options: Pick<ConnectOptions, "home" | "foreground" | "json">) {
+  const home = resolveAcprouterHome(options.home);
+  if (!hasEnrollment(readDeviceConfig(home))) {
+    printError(
+      "No valid enrollment. Run the connect command from the Router dashboard first.",
+      options,
+    );
+    process.exitCode = 1;
+    return;
+  }
+  if (!options.foreground) {
+    const service = readPersistentServiceStatus();
+    if (service.installed) {
+      try {
+        if (service.running !== true && resolveLocalDaemonState(home).running) {
+          // A user may have manually resumed a stopped managed bridge. Stop
+          // that unmanaged process before asking the OS manager to start its
+          // own copy, otherwise both processes would share one PID file.
+          await stopDaemon({ home });
+        }
+        const started = startPersistentService();
+        printResult(
+          {
+            action: "started" as const,
+            manager: started.manager,
+            definitionPath: started.definitionPath,
+          },
+          options,
+          (r) => [`Started ACP Router service (${r.manager}).`],
+        );
+      } catch (error) {
+        printError(error instanceof Error ? error.message : String(error), options);
+        process.exitCode = 1;
+      }
+      return;
+    }
+  }
+  await runConnect(options);
 }
 
 interface ConnectResult {
@@ -196,6 +244,30 @@ export async function runConnect(options: ConnectOptions): Promise<void> {
   if (options.foreground) {
     const code = await startForeground({ home });
     process.exitCode = code;
+    return;
+  }
+
+  const service = readPersistentServiceStatus();
+  if (service.installed) {
+    try {
+      const started = startPersistentService();
+      printResult(
+        {
+          action: selfHealing && !isReenrolling ? "self_healed" : "started",
+          manager: started.manager,
+          definitionPath: started.definitionPath,
+          server: config.server,
+          dir: config.dir,
+        },
+        options,
+        (r) => [
+          `${r.action === "self_healed" ? "Reconnected" : "Connected"} through ${r.manager}. Server: ${r.server}. Dir: ${r.dir}.`,
+        ],
+      );
+    } catch (error) {
+      printError(error instanceof Error ? error.message : String(error), options);
+      process.exitCode = 1;
+    }
     return;
   }
 

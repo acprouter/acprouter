@@ -16,6 +16,7 @@ import { resolveAgentDistribution, type SpawnSpec } from "./agent-distribution";
 import { type SpawnedAgent, spawnAndInitializeAgent } from "./agent-spawn";
 import { ChannelFileService, ChannelFilesError } from "./channel-files";
 import { terminateAgent } from "./terminate-agent";
+import { createTurnProcessReaper, type TurnProcessReaper } from "./turn-process-reaper";
 
 /**
  * One live `session/new` → spawned-process turn (spec §5.4: "one agent
@@ -25,6 +26,8 @@ import { terminateAgent } from "./terminate-agent";
  */
 interface BridgeSession {
   registrySlug: string;
+  /** The directory this session's agent process was spawned in and its ACP `cwd`. */
+  dir: string;
   child: ChildProcessWithoutNullStreams;
   inner: acp.ClientConnection;
   response: acp.LoadSessionResponse;
@@ -32,9 +35,28 @@ interface BridgeSession {
   activeConfig: symbol | null;
   configRevision: number;
   modeRevision: number;
+  /** Strict Stop for the active prompt (agents without a native one, see `turn-process-reaper.ts`). */
+  turnReaper: TurnProcessReaper | null;
+  /** Last time the Router used this session (`Date.now()`), for the idle timeout. */
+  lastUsedAt: number;
+  /** Increases with every use across all sessions: least recently used goes first for room. */
+  useOrder: number;
+  /**
+   * Whether the agent has saved this conversation, so a fresh process can load
+   * it: a turn ran, or it was itself restored by load/resume. Codex saves a
+   * conversation only at its first turn, so a blank one (created, maybe
+   * configured, never prompted) cannot be loaded again once its process ends.
+   */
+  saved: boolean;
+}
+
+interface CarriedSettings {
+  config: { id: string; value: unknown }[];
+  modeId: string | null;
 }
 
 interface SpawnedBridgeAgent extends SpawnedAgent {
+  dir: string;
   initialState: {
     config?: { sessionId: string; options: acp.SessionConfigOption[] };
     mode?: { sessionId: string; currentModeId: string };
@@ -54,6 +76,8 @@ export interface BridgeAgentDeps {
   /** `DeviceConfig.authStatus` (task #9) — reported the same way, on the same `_meta`. */
   authStatus?: AuthStatus | null;
   log?: (line: string) => void;
+  /** Test seam for strict Stop; production builds one per prompt from the agent's own pid. */
+  createTurnReaper?: (session: { rootPid: number; registrySlug: string }) => TurnProcessReaper;
   /**
    * Defaults to `resolveAgentDistribution` (the real pinned-registry
    * lookup). Overridable ONLY so `bridge-agent.integration.test.ts` can
@@ -64,12 +88,74 @@ export interface BridgeAgentDeps {
    * pinned lookup there.
    */
   resolveDistribution?: (registrySlug: string) => SpawnSpec | null;
+  /**
+   * Opt-in for hosts that run each session in a folder of their own (Buda
+   * Connector puts a session in its Agent's folder). Given the Router's
+   * `session/new` / `session/load` request, returns the absolute directory the
+   * HOST chose, or `undefined` to keep `dir`. It must validate whatever it
+   * reads from the request and throw to reject it. The plain `acprouter` CLI
+   * never sets this, so there the Router's `cwd` stays ignored (invariant 2).
+   */
+  resolveSessionDir?: (
+    params: acp.NewSessionRequest | acp.LoadSessionRequest,
+  ) => Promise<string | undefined>;
+  /**
+   * How long a session's agent process may sit unused (no prompt, load,
+   * setting change or file transfer) before it is ended. Defaults to
+   * `BRIDGE_SESSION_IDLE_TIMEOUT_MS`; `ACPROUTER_SESSION_IDLE_TIMEOUT_MS` overrides it.
+   */
+  idleTimeoutMs?: number;
+  /** The same for a blank session (never prompted); see `BRIDGE_BLANK_SESSION_IDLE_TIMEOUT_MS`. */
+  blankIdleTimeoutMs?: number;
+  /** Most agent processes kept at once; see `BRIDGE_MAX_LIVE_SESSIONS`. */
+  maxLiveSessions?: number;
+  /** Called whenever the Router completes `initialize` (it accepted this machine). */
+  onRouterInitialize?: () => void;
 }
 
 export interface BridgeAgentHandle {
   app: acp.AgentApp;
   /** Kills every still-live spawned agent process and closes its inner connection — called on bridge shutdown so a dead Router connection never leaves an orphaned `npx` process behind. */
   disposeAllSessions(): Promise<void>;
+  /**
+   * Ends every live agent process but keeps the bridge usable: the Router can
+   * still `session/load` the same conversations later. Used when the host
+   * ended this machine's access. Resolves to how many processes were ended.
+   */
+  closeAllSessions(): Promise<number>;
+  /** How many agent processes this bridge currently keeps (diagnostics and tests). */
+  liveSessionCount(): number;
+}
+
+/**
+ * An agent process (Codex, Claude Code) is one per conversation and holds
+ * hundreds of MB, so one nobody is using is ended after this long. The
+ * conversation is not lost: the Router's next `session/load` (every Buda turn
+ * and settings refresh starts with one) restores it in a fresh process, the
+ * same way it is restored after this machine restarts.
+ */
+export const BRIDGE_SESSION_IDLE_TIMEOUT_MS = 10 * 60_000;
+/**
+ * A blank session (opened, never prompted — Buda prepares one as soon as a
+ * conversation is opened) cannot be restored once its process ends: the agent
+ * saves a conversation only at its first turn. It is still ended, so opened
+ * and abandoned conversations do not pile up, but only after this much longer
+ * wait, and it is the last choice when making room.
+ */
+export const BRIDGE_BLANK_SESSION_IDLE_TIMEOUT_MS = 60 * 60_000;
+/**
+ * At most this many agent processes are kept at once. Opening one more ends
+ * the least recently used idle one first (a saved one before a blank one; it
+ * is restored on its next use); sessions with a turn or request in flight are
+ * never ended for room.
+ */
+export const BRIDGE_MAX_LIVE_SESSIONS = 8;
+
+function readIdleTimeoutOverride(): number | undefined {
+  const raw = process.env.ACPROUTER_SESSION_IDLE_TIMEOUT_MS;
+  if (!raw) return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 /**
@@ -82,6 +168,9 @@ export interface BridgeAgentHandle {
  * resolves against the pinned registry below, and any other value fails
  * closed via `resolveAgentDistribution` returning `null`.
  */
+/** How long Stop waits for the agent to end its own turn before ending the turn's commands. */
+const STRICT_STOP_SETTLE_MS = 3_000;
+
 function readRegistrySlug(params: acp.NewSessionRequest | acp.LoadSessionRequest): string | null {
   const meta = params._meta;
   if (!meta || typeof meta !== "object") return null;
@@ -102,7 +191,9 @@ function readRegistrySlug(params: acp.NewSessionRequest | acp.LoadSessionRequest
  *    a command/args from the Router and hands it to `spawn`.
  * 2. Local-only cwd — every `NewSessionRequest` sent to the spawned
  *    process uses `deps.dir`, never `ctx.params.cwd`. `ctx.params.cwd` is
- *    never read anywhere below.
+ *    never read anywhere below. A host may opt in to per-session folders with
+ *    `deps.resolveSessionDir`, which chooses (and validates) the directory
+ *    itself; the Router still never supplies a path that is used as-is.
  *
  * A third, non-obvious spawn primitive falls out of the same threat model
  * and is closed the same way: `NewSessionRequest.mcpServers` can itself
@@ -120,17 +211,47 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
   const loading = new Map<acp.SessionId, Promise<BridgeSession>>();
   const log = deps.log ?? (() => {});
   const resolveDistribution = deps.resolveDistribution ?? resolveAgentDistribution;
+  const idleTimeoutMs =
+    deps.idleTimeoutMs ?? readIdleTimeoutOverride() ?? BRIDGE_SESSION_IDLE_TIMEOUT_MS;
+  const blankIdleTimeoutMs = Math.max(
+    idleTimeoutMs,
+    deps.blankIdleTimeoutMs ?? BRIDGE_BLANK_SESSION_IDLE_TIMEOUT_MS,
+  );
+  const maxLiveSessions = Math.max(1, deps.maxLiveSessions ?? BRIDGE_MAX_LIVE_SESSIONS);
+  /** `undefined` = the request asked for no particular folder (or the host has no resolver). */
+  async function requestedSessionDir(
+    params: acp.NewSessionRequest | acp.LoadSessionRequest,
+  ): Promise<string | undefined> {
+    if (!deps.resolveSessionDir) return undefined;
+    try {
+      return await deps.resolveSessionDir(params);
+    } catch (error) {
+      throw acp.RequestError.invalidParams(
+        { reason: "workdir_rejected" },
+        `the host rejected the requested working directory: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
   let routerConnection: acp.AgentConnection | null = null;
-  const channelFiles = new ChannelFileService(deps.dir, (sessionId) => {
-    const session = sessions.get(sessionId);
-    return session &&
-      routerConnection &&
-      !routerConnection.signal.aborted &&
-      !session.inner.signal.aborted &&
-      session.child.exitCode === null
-      ? { session, connection: routerConnection }
-      : undefined;
-  });
+  // A transfer lives in its session's own folder (`session.dir`), the one the
+  // agent process was started in, so a native channel's files are inside the
+  // folder the agent may already use — never a grant to the bridge's root.
+  const channelFiles = new ChannelFileService(
+    deps.dir,
+    (sessionId) => {
+      const session = sessions.get(sessionId);
+      return session &&
+        routerConnection &&
+        !routerConnection.signal.aborted &&
+        !session.inner.signal.aborted &&
+        session.child.exitCode === null
+        ? { session, connection: routerConnection, dir: session.dir }
+        : undefined;
+    },
+    undefined,
+    () => [...sessions.values()].map((session) => session.dir),
+    { log },
+  );
 
   const fileOperation = async <T>(operation: () => Promise<T>): Promise<T> => {
     try {
@@ -147,6 +268,68 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
   let disposed = false;
   let reportedDisconnected = false;
   const pendingUpdates = new Map<acp.SessionId, Set<Promise<void>>>();
+  /** Agent processes being started right now, counted against `maxLiveSessions`. */
+  let spawning = 0;
+  let idleSweep: ReturnType<typeof setInterval> | null = null;
+
+  let uses = 0;
+  const touch = (session: BridgeSession) => {
+    session.lastUsedAt = Date.now();
+    session.useOrder = ++uses;
+  };
+
+  const isBusy = (sessionId: acp.SessionId, session: BridgeSession) =>
+    session.activePrompt !== null || session.activeConfig !== null || loading.has(sessionId);
+
+  /** Ends one live session's process; the conversation can still be restored with `session/load`. */
+  async function endSession(
+    sessionId: acp.SessionId,
+    session: BridgeSession,
+    reason: string,
+  ): Promise<void> {
+    if (sessions.get(sessionId) !== session) return;
+    sessions.delete(sessionId);
+    log(`ending ${session.registrySlug} process for session ${sessionId}: ${reason}`);
+    await closeSession(session);
+  }
+
+  async function sweepIdleSessions(): Promise<void> {
+    const now = Date.now();
+    for (const [sessionId, session] of [...sessions]) {
+      const idleMs = now - session.lastUsedAt;
+      const limit = session.saved ? idleTimeoutMs : blankIdleTimeoutMs;
+      if (isBusy(sessionId, session) || idleMs < limit) continue;
+      await endSession(sessionId, session, `idle for ${Math.round(idleMs / 1000)}s`);
+    }
+    if (sessions.size === 0 && idleSweep) {
+      clearInterval(idleSweep);
+      idleSweep = null;
+    }
+  }
+
+  function watchIdleSessions(): void {
+    if (idleSweep || disposed) return;
+    const every = Math.max(250, Math.min(60_000, Math.floor(idleTimeoutMs / 4)));
+    idleSweep = setInterval(() => {
+      void sweepIdleSessions().catch((error) =>
+        log(`could not end idle sessions: ${String(error)}`),
+      );
+    }, every);
+    idleSweep.unref?.();
+  }
+
+  /** Before starting another process: end least recently used idle ones over the limit. */
+  async function makeRoomForSession(): Promise<void> {
+    const idle = [...sessions]
+      .filter(([sessionId, session]) => !isBusy(sessionId, session))
+      // Saved ones first (they come back on their next load), then least recently used.
+      .sort(([, a], [, b]) => Number(b.saved) - Number(a.saved) || a.useOrder - b.useOrder);
+    while (sessions.size + spawning > maxLiveSessions) {
+      const next = idle.shift();
+      if (!next) break; // every live session is busy; never end work in flight for room
+      await endSession(next[0], next[1], "making room for another session");
+    }
+  }
 
   function routerClient(): acp.AgentContext {
     if (!routerConnection || routerConnection.signal.aborted) {
@@ -188,14 +371,56 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
   async function closeSession(session: Pick<BridgeSession, "child" | "inner">): Promise<void> {
     await terminateAgent(session.child, log);
     session.inner.close(new Error("bridge session closed"));
+    // Its transfers end with it rather than staying writable until a sweep.
+    await channelFiles.revoke((authority) => authority.session === session);
   }
 
-  async function spawnSession(registrySlug: string): Promise<SpawnedBridgeAgent> {
+  /**
+   * Codex already stops its interrupted turn's terminals natively (through
+   * `codex-app-server-proxy.ts`); every other agent gets the process-table
+   * reaper so Stop also ends the commands the stopped turn started.
+   */
+  function turnReaperFor(session: BridgeSession): TurnProcessReaper | null {
+    const rootPid = session.child.pid;
+    if (!rootPid || session.registrySlug === "codex-acp") return null;
+    return deps.createTurnReaper
+      ? deps.createTurnReaper({ rootPid, registrySlug: session.registrySlug })
+      : createTurnProcessReaper({ rootPid, log });
+  }
+
+  async function stopTurnCommands(session: BridgeSession, prompt: symbol | null): Promise<void> {
+    const reaper = session.turnReaper;
+    if (!reaper || !prompt) return;
+    // Let the agent unwind first: it ends a foreground command itself, and a
+    // command started after this point still belongs to the stopped turn.
+    const deadline = Date.now() + STRICT_STOP_SETTLE_MS;
+    while (session.activePrompt === prompt && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const ended = await reaper.reap();
+    if (ended.length)
+      log(`${session.registrySlug}: Stop ended ${ended.length} process(es) the turn started`);
+  }
+
+  async function spawnSession(registrySlug: string, dir: string): Promise<SpawnedBridgeAgent> {
+    spawning += 1;
+    try {
+      await makeRoomForSession();
+      return await spawnCountedSession(registrySlug, dir);
+    } finally {
+      spawning -= 1;
+    }
+  }
+
+  async function spawnCountedSession(
+    registrySlug: string,
+    dir: string,
+  ): Promise<SpawnedBridgeAgent> {
     const initialState: SpawnedBridgeAgent["initialState"] = {};
     let ownedInner: acp.ClientConnection | null = null;
     const spawned = await spawnAndInitializeAgent({
       registrySlug,
-      dir: deps.dir,
+      dir,
       log,
       resolveDistribution,
       onSessionUpdate: (innerCtx) => {
@@ -268,13 +493,71 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       await closeSession(spawned);
       throw acp.RequestError.internalError(null, "bridge is shutting down");
     }
-    return { ...spawned, initialState };
+    return { ...spawned, dir, initialState };
+  }
+
+  /** What a conversation had chosen before it moves to another folder. */
+  function carriedSettings(session: BridgeSession): CarriedSettings {
+    return {
+      config: (session.response.configOptions ?? []).map((option) => ({
+        id: option.id,
+        value: option.currentValue,
+      })),
+      modeId: session.response.modes?.currentModeId ?? null,
+    };
+  }
+
+  /** Best effort, in the original order (a model's reasoning choices depend on the model). */
+  async function reapplySettings(
+    session: BridgeSession,
+    sessionId: acp.SessionId,
+    carried: CarriedSettings,
+  ): Promise<void> {
+    for (const { id, value } of carried.config) {
+      const option = session.response.configOptions?.find((item) => item.id === id);
+      if (!option || option.currentValue === value) continue;
+      const offered =
+        option.type === "select"
+          ? option.options
+              .flatMap((item) => ("options" in item ? item.options : [item]))
+              .some((item) => item.value === value)
+          : option.type === "boolean" && typeof value === "boolean";
+      if (!offered) continue;
+      try {
+        const response = await session.inner.agent.request(
+          acp.methods.agent.session.setConfigOption,
+          { sessionId, configId: id, value } as acp.SetSessionConfigOptionRequest,
+        );
+        session.response.configOptions = response.configOptions;
+      } catch (error) {
+        log(`could not keep ${id} after moving ${sessionId}: ${String(error)}`);
+      }
+    }
+    const modes = session.response.modes;
+    if (
+      carried.modeId &&
+      modes &&
+      modes.currentModeId !== carried.modeId &&
+      modes.availableModes.some((mode) => mode.id === carried.modeId)
+    ) {
+      try {
+        await session.inner.agent.request(acp.methods.agent.session.setMode, {
+          sessionId,
+          modeId: carried.modeId,
+        });
+        session.response.modes = { ...modes, currentModeId: carried.modeId };
+      } catch (error) {
+        log(`could not keep mode after moving ${sessionId}: ${String(error)}`);
+      }
+    }
+    await Promise.all(pendingUpdates.get(sessionId) ?? []);
   }
 
   async function rememberSession(
     sessionId: acp.SessionId,
     spawned: SpawnedBridgeAgent,
     response: acp.LoadSessionResponse,
+    saved: boolean,
   ): Promise<BridgeSession> {
     if (disposed || spawned.inner.signal.aborted || spawned.child.exitCode !== null) {
       await closeSession(spawned);
@@ -286,6 +569,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
     }
     const session: BridgeSession = {
       registrySlug: spawned.registrySlug,
+      dir: spawned.dir,
       child: spawned.child,
       inner: spawned.inner,
       response: {
@@ -300,6 +584,10 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       activeConfig: null,
       configRevision: 0,
       modeRevision: 0,
+      turnReaper: null,
+      lastUsedAt: Date.now(),
+      useOrder: ++uses,
+      saved,
     };
     if (spawned.initialState.config?.sessionId === sessionId) {
       session.response.configOptions = spawned.initialState.config.options;
@@ -311,6 +599,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       };
     }
     sessions.set(sessionId, session);
+    watchIdleSessions();
     const forget = () => {
       // A late close from a replaced child must not remove its replacement.
       if (sessions.get(sessionId) === session) sessions.delete(sessionId);
@@ -330,24 +619,35 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
     return session;
   }
 
-  async function restoreSession(params: acp.LoadSessionRequest): Promise<BridgeSession> {
+  async function restoreSession(
+    params: acp.LoadSessionRequest,
+    dir: string,
+  ): Promise<BridgeSession> {
     const registrySlug = resolveSessionSlug(params);
-    const spawned = await spawnSession(registrySlug);
+    const spawned = await spawnSession(registrySlug, dir);
     try {
-      if (!spawned.initializeResult.agentCapabilities?.loadSession) {
+      // Prefer `session/load`; an agent that only advertises `session/resume`
+      // still reattaches the same conversation (with its context) after the
+      // machine or this bridge restarted.
+      // Adapted from Paseo (Apache-2.0): packages/server/src/server/agent/providers/acp-agent.ts
+      const capabilities = spawned.initializeResult.agentCapabilities;
+      const restore = { sessionId: params.sessionId, cwd: dir, mcpServers: [] };
+      let response: acp.LoadSessionResponse;
+      if (capabilities?.loadSession) {
+        response = await spawned.inner.agent.request(acp.methods.agent.session.load, {
+          ...restore,
+          additionalDirectories: [],
+        });
+      } else if (capabilities?.sessionCapabilities?.resume) {
+        response = await spawned.inner.agent.request(acp.methods.agent.session.resume, restore);
+      } else {
         throw acp.RequestError.invalidParams(
           { sessionId: params.sessionId, registrySlug },
           "configured agent does not support loading an existing ACP session",
         );
       }
-      const response = await spawned.inner.agent.request(acp.methods.agent.session.load, {
-        sessionId: params.sessionId,
-        cwd: deps.dir,
-        additionalDirectories: [],
-        mcpServers: [],
-      });
       await Promise.all(pendingUpdates.get(params.sessionId) ?? []);
-      return await rememberSession(params.sessionId, spawned, response);
+      return await rememberSession(params.sessionId, spawned, response, true);
     } catch (error) {
       await closeSession(spawned);
       throw error;
@@ -381,6 +681,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
         "bridge session still has an active prompt or configuration request",
       );
     }
+    touch(session);
     return session;
   }
 
@@ -393,6 +694,10 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
         .catch(() => undefined)
         .finally(() => {
           if (routerConnection === connection) routerConnection = null;
+          // Transfers begun over a closed connection can never be used again.
+          void channelFiles
+            .revoke((authority) => authority.connection === connection)
+            .catch((error) => log(`could not end channel file transfers: ${String(error)}`));
         });
     })
     .onRequest(acp.methods.agent.initialize, () => {
@@ -403,6 +708,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       // from whatever `connect` found once — this handler runs on every
       // reconnect, so a version bump between connects is reflected on the
       // next one rather than going stale for the bridge process's lifetime.
+      deps.onRouterInitialize?.();
       const registrySlug = deps.registrySlug ?? null;
       const detection = registrySlug ? detectAgent(registrySlug) : null;
       const meta: BridgeInitializeMeta = {
@@ -415,7 +721,8 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       };
       return {
         protocolVersion: acp.PROTOCOL_VERSION,
-        agentCapabilities: { loadSession: true },
+        // `close` lets the Router end a conversation's process as soon as it is done with it.
+        agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } },
         authMethods: [],
         _meta: meta,
       };
@@ -441,13 +748,14 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
     )
     .onRequest(acp.methods.agent.session.new, async (ctx) => {
       const registrySlug = resolveSessionSlug(ctx.params);
-      const spawned = await spawnSession(registrySlug);
+      const dir = (await requestedSessionDir(ctx.params)) ?? deps.dir;
+      const spawned = await spawnSession(registrySlug, dir);
       const { child, inner } = spawned;
 
       let newSession: acp.NewSessionResponse;
       try {
         newSession = await inner.agent.request(acp.methods.agent.session.new, {
-          cwd: deps.dir,
+          cwd: dir,
           additionalDirectories: [],
           mcpServers: [],
         });
@@ -461,7 +769,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       }
 
       const { sessionId, ...response } = newSession;
-      const session = await rememberSession(sessionId, spawned, response);
+      const session = await rememberSession(sessionId, spawned, response, false);
 
       // Forwarded in full, not just `{ sessionId }` — `modes`/`configOptions`/
       // `_meta` are the spawned agent's real negotiated capabilities (spec
@@ -483,10 +791,32 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
     })
     .onRequest(acp.methods.agent.session.load, async (ctx) => {
       const sessionId = ctx.params.sessionId;
+      const requestedDir = await requestedSessionDir(ctx.params);
+      let carried: CarriedSettings | null = null;
       let session = sessions.get(sessionId);
       if (session && (session.inner.signal.aborted || session.child.exitCode !== null)) {
         sessions.delete(sessionId);
         await closeSession(session);
+        session = undefined;
+      }
+      if (session && requestedDir !== undefined && requestedDir !== session.dir) {
+        // The host moved this conversation to another folder. An agent's cwd is
+        // fixed when its process starts, so restore it in the new folder the
+        // same way a session whose process ended is restored.
+        if (session.activePrompt || session.activeConfig) {
+          throw acp.RequestError.invalidParams(
+            { sessionId, reason: "session_busy" },
+            "bridge session still has an active prompt; wait for it to finish before loading",
+          );
+        }
+        log(`moving session ${sessionId} to ${requestedDir}`);
+        carried = carriedSettings(session);
+        sessions.delete(sessionId);
+        await closeSession(session);
+        // Files a channel left for it in the old folder go with the old process.
+        await channelFiles
+          .forgetSessionDirectory(sessionId, session.dir)
+          .catch((error) => log(`could not clean channel files after moving: ${String(error)}`));
         session = undefined;
       }
       if (session) {
@@ -505,11 +835,12 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
         }
         // The live process already owns the conversation; loading it again
         // could reset or duplicate work. Only a missing process needs load.
+        touch(session);
         return session.response;
       }
       let pending = loading.get(sessionId);
       if (!pending) {
-        pending = restoreSession(ctx.params);
+        pending = restoreSession(ctx.params, requestedDir ?? deps.dir);
         loading.set(sessionId, pending);
       }
       try {
@@ -520,6 +851,9 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
             "registrySlug does not match the existing session",
           );
         }
+        // A moved conversation keeps the model, reasoning and mode the user had
+        // chosen; a fresh process would otherwise start from the agent's defaults.
+        if (carried) await reapplySettings(session, sessionId, carried);
         return session.response;
       } finally {
         if (loading.get(sessionId) === pending) loading.delete(sessionId);
@@ -559,6 +893,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
         };
       } finally {
         if (session.activeConfig === token) session.activeConfig = null;
+        touch(session);
       }
     })
     .onRequest(acp.methods.agent.session.setMode, async (ctx) => {
@@ -581,6 +916,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
         return response;
       } finally {
         if (session.activeConfig === token) session.activeConfig = null;
+        touch(session);
       }
     })
     .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
@@ -615,6 +951,10 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       }
       const promptToken = Symbol("active prompt");
       session.activePrompt = promptToken;
+      session.saved = true;
+      touch(session);
+      session.turnReaper = turnReaperFor(session);
+      await session.turnReaper?.baseline();
       // Flush updates already emitted by the child before the terminal
       // response closes the Router's event stream. Never retry the prompt.
       try {
@@ -629,26 +969,64 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
         // The child, rather than the outer socket, owns this lock. Closing
         // an outer request cannot permit another turn while it still runs.
         if (session.activePrompt === promptToken) session.activePrompt = null;
+        touch(session);
         finishFiles();
+        // Kept for a cancel that lands right as the prompt ends; replaced by the next prompt.
       }
     })
     .onNotification(acp.methods.agent.session.cancel, (ctx) => {
       const session = sessions.get(ctx.params.sessionId);
       if (!session) return; // nothing in flight for this id — accept-and-ignore, same posture as before task #8
+      touch(session);
+      const prompt = session.activePrompt;
       void session.inner.agent
         .notify(acp.methods.agent.session.cancel, ctx.params)
         .catch((error) => {
           log(`failed to relay session/cancel to ${session.registrySlug}: ${String(error)}`);
         });
+      void stopTurnCommands(session, prompt).catch((error) => {
+        log(`strict stop failed for ${session.registrySlug}: ${String(error)}`);
+      });
+    })
+    .onRequest(acp.methods.agent.session.close, async (ctx) => {
+      // The Router is done with this conversation. Idempotent: an unknown or
+      // already-ended session is already closed. Per ACP, work in flight is
+      // cancelled first; ending the process then frees everything it held.
+      const session = sessions.get(ctx.params.sessionId);
+      if (!session) return {};
+      if (session.activePrompt) {
+        await session.inner.agent
+          .notify(acp.methods.agent.session.cancel, { sessionId: ctx.params.sessionId })
+          .catch(() => undefined);
+      }
+      await endSession(ctx.params.sessionId, session, "closed by the Router");
+      return {};
     });
 
   async function disposeAllSessions(): Promise<void> {
     disposed = true;
+    if (idleSweep) clearInterval(idleSweep);
+    idleSweep = null;
     const live = [...sessions.values()];
     sessions.clear();
     await Promise.all(live.map(async (session) => closeSession(session)));
     await channelFiles.close();
   }
 
-  return { app, disposeAllSessions };
+  async function closeAllSessions(): Promise<number> {
+    const live = [...sessions];
+    await Promise.all(
+      live.map(([sessionId, session]) =>
+        endSession(sessionId, session, "this machine's access ended"),
+      ),
+    );
+    return live.length;
+  }
+
+  return {
+    app,
+    disposeAllSessions,
+    closeAllSessions,
+    liveSessionCount: () => sessions.size,
+  };
 }

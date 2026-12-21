@@ -1,8 +1,9 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import {
   ensureAcprouterHome,
   HEARTBEAT_STALE_MS,
+  type HeartbeatInfo,
   LOG_BACKUP_COUNT,
   LOG_MAX_BYTES,
   logFilePath,
@@ -34,6 +35,7 @@ const KILL_GRACE_MS = 3000;
 export interface PidInfo {
   pid: number;
   startedAt: string;
+  foreground?: boolean;
 }
 
 /**
@@ -51,8 +53,8 @@ export interface LocalDaemonState {
   pidInfo: PidInfo | null;
   running: boolean;
   stalePidFile: boolean;
-  /** `false` when the PID is alive but its heartbeat is missing or older than `HEARTBEAT_STALE_MS` — a hung event loop, not a dead process. */
-  heartbeatFresh: boolean;
+  /** Only a recent sample from the current process can speak for this bridge. */
+  heartbeat: HeartbeatInfo | null;
 }
 
 export interface DetachedStartResult {
@@ -64,8 +66,12 @@ function readPidFile(path: string): PidInfo | null {
   if (!existsSync(path)) return null;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8"));
-    if (typeof parsed?.pid !== "number") return null;
-    return { pid: parsed.pid, startedAt: parsed.startedAt ?? "unknown" };
+    if (!Number.isSafeInteger(parsed?.pid) || parsed.pid <= 1) return null;
+    return {
+      pid: parsed.pid,
+      startedAt: parsed.startedAt ?? "unknown",
+      foreground: parsed.foreground === true,
+    };
   } catch {
     return null;
   }
@@ -81,27 +87,26 @@ export function isProcessRunning(pid: number): boolean {
   }
 }
 
-/**
- * Signals the whole process group, not just the daemon's own pid.
- *
- * `spawn(..., { detached: true })` makes the child the leader of a new
- * process group on POSIX (its pgid equals its pid), so `-pid` reaches every
- * descendant it spawns. This is what makes `--force` a real "process tree"
- * kill without a `tree-kill` dependency, and it is the invariant task #8's
- * per-session agent processes will rely on.
- */
-function signalProcessGroup(pid: number, signal: NodeJS.Signals): boolean {
+// Detached bridges lead their own POSIX process group. Foreground bridges
+// share the terminal's group, so signal only the bridge and let it shut down
+// its sessions. PID files from older detached bridges have no foreground flag.
+function signalBridge({ pid, foreground }: PidInfo, signal: NodeJS.Signals): void {
   try {
-    process.kill(process.platform === "win32" ? pid : -pid, signal);
-    return true;
+    process.kill(process.platform === "win32" || foreground ? pid : -pid, signal);
   } catch {
-    return false;
+    // The bridge may already have exited. waitForExit checks the actual PID.
   }
 }
 
-function removeStalePidFile(pidPath: string): void {
+// On Windows an external SIGTERM forcibly terminates Node with exit code 1.
+// Scope a cooperative stop request to this foreground run, even after PID reuse.
+export function foregroundStopPath(pidPath: string, info: PidInfo): string {
+  return `${pidPath}.${info.pid}.${Date.parse(info.startedAt)}.stop`;
+}
+
+function removeStateFile(path: string): void {
   try {
-    unlinkSync(pidPath);
+    unlinkSync(path);
   } catch {
     // Already gone — fine.
   }
@@ -155,11 +160,13 @@ export function tailLog(home?: string, lines = 30): string | null {
   return content.slice(-lines).join("\n");
 }
 
-function isHeartbeatFresh(home: string): boolean {
+function currentHeartbeat(home: string, processInfo: PidInfo): HeartbeatInfo | null {
   const heartbeat = readHeartbeat(home);
-  if (!heartbeat) return false;
-  const age = Date.now() - new Date(heartbeat.updatedAt).getTime();
-  return Number.isFinite(age) && age <= HEARTBEAT_STALE_MS;
+  if (!heartbeat || heartbeat.pid !== processInfo.pid) return null;
+  const timestamp = Date.parse(heartbeat.updatedAt);
+  const age = Date.now() - timestamp;
+  if (timestamp < Date.parse(processInfo.startedAt)) return null;
+  return age >= 0 && age <= HEARTBEAT_STALE_MS ? heartbeat : null;
 }
 
 export function resolveLocalDaemonState(home?: string): LocalDaemonState {
@@ -176,9 +183,7 @@ export function resolveLocalDaemonState(home?: string): LocalDaemonState {
     pidInfo,
     running,
     stalePidFile: Boolean(pidInfo) && !running,
-    // Only meaningful while `running` — no point reading a heartbeat file
-    // for a PID that's already confirmed dead.
-    heartbeatFresh: running ? isHeartbeatFresh(resolvedHome) : false,
+    heartbeat: running && pidInfo ? currentHeartbeat(resolvedHome, pidInfo) : null,
   };
 }
 
@@ -197,7 +202,7 @@ export function resolveLocalDaemonState(home?: string): LocalDaemonState {
  * stuck process; it just isn't doing anything).
  */
 export function resolveBridgeStatus(state: LocalDaemonState): BridgeStatus {
-  if (state.running) return state.heartbeatFresh ? "running" : "unresponsive";
+  if (state.running) return state.heartbeat ? "running" : "unresponsive";
   if (state.stalePidFile) return "stale_pid";
   return "stopped";
 }
@@ -348,7 +353,7 @@ export function startForeground(options: StartOptions = {}): Promise<number> {
 
   const child: ChildProcess = spawn(
     process.execPath,
-    [...process.execArgv, process.argv[1] ?? "", RUN_BRIDGE_COMMAND],
+    [...process.execArgv, process.argv[1] ?? "", RUN_BRIDGE_COMMAND, "--foreground"],
     {
       stdio: "inherit",
       env: { ...process.env, ACPROUTER_HOME: home },
@@ -381,21 +386,27 @@ async function waitForExit(pid: number, timeoutMs: number): Promise<boolean> {
   return !isProcessRunning(pid);
 }
 
-/** Graceful stop with timeout → `--force` escalates to SIGKILL over the process group. */
+/** Graceful stop with timeout → `--force` escalates to SIGKILL for the bridge or its detached group. */
 export async function stopDaemon(options: StopOptions = {}): Promise<StopResult> {
   const state = resolveLocalDaemonState(options.home);
   if (!state.pidInfo) return { action: "not_running" };
 
   const pid = state.pidInfo.pid;
   if (!isProcessRunning(pid)) {
-    removeStalePidFile(state.pidPath);
+    removeStateFile(state.pidPath);
     return { action: "not_running" };
   }
 
-  signalProcessGroup(pid, "SIGTERM");
+  const request =
+    process.platform === "win32" && state.pidInfo.foreground
+      ? foregroundStopPath(state.pidPath, state.pidInfo)
+      : null;
+  if (request) writeFileSync(request, "", { flag: "a" });
+  else signalBridge(state.pidInfo, "SIGTERM");
   const exitedGracefully = await waitForExit(pid, options.timeoutMs ?? DEFAULT_STOP_TIMEOUT_MS);
+  if (request) removeStateFile(request);
   if (exitedGracefully) {
-    removeStalePidFile(state.pidPath);
+    removeStateFile(state.pidPath);
     return { action: "stopped", pid };
   }
 
@@ -405,9 +416,9 @@ export async function stopDaemon(options: StopOptions = {}): Promise<StopResult>
     );
   }
 
-  signalProcessGroup(pid, "SIGKILL");
+  signalBridge(state.pidInfo, "SIGKILL");
   const killed = await waitForExit(pid, options.killTimeoutMs ?? KILL_GRACE_MS);
-  removeStalePidFile(state.pidPath);
+  removeStateFile(state.pidPath);
   if (!killed) {
     throw new Error(`Bridge (PID ${pid}) did not exit even after SIGKILL.`);
   }

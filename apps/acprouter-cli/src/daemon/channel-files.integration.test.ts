@@ -1,6 +1,17 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync, readdirSync } from "node:fs";
+import {
+  chmod,
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { CHANNEL_FILE_LIMITS, type ChannelFileManifestItem } from "@acprouter/contract";
@@ -355,6 +366,77 @@ describe.skipIf(!supportsChannelFiles())(
         turnId: "after-cleanup",
         transferId: next.transferId,
       });
+    });
+
+    it("keeps transfers in the session's own folder and sweeps every folder it used, including one it left or an earlier run's", async () => {
+      const first = path.join(dir, "first");
+      const second = path.join(dir, "second");
+      await mkdir(first);
+      await mkdir(second);
+      authority = { session: {}, connection: {}, dir: first };
+      const prepared = await service.begin({ sessionId: "session", turnId: "kept", files: [] });
+      const scope = { sessionId: "session", turnId: "kept", transferId: prepared.transferId };
+      expect(prepared.outputDirectory.startsWith(`${first}/.buda-channel-files/`)).toBe(true);
+      await service.commit(scope);
+      service.startPrompt("session", scope)();
+      await service.release(scope); // retained for a follow-up turn in `first`
+      // The connector root holds only the registry of session-folder roots, no transfer.
+      expect(readdirSync(path.join(dir, ".buda-channel-files"))).toEqual(["roots.json"]);
+
+      // The session now runs in `second` (a new live session identity).
+      authority = { session: {}, connection: {}, dir: second };
+      const moved = await service.begin({ sessionId: "session", turnId: "moved", files: [] });
+      expect(moved.outputDirectory.startsWith(`${second}/.buda-channel-files/`)).toBe(true);
+      await service.sweep();
+      expect(existsSync(prepared.outputDirectory)).toBe(true);
+
+      // After retention, the folder the session left is swept and left as it was found.
+      now += 24 * 60 * 60_000 + 1_000;
+      await service.sweep();
+      expect(existsSync(path.join(first, ".buda-channel-files"))).toBe(false);
+      // `moved` expired unused and is gone with its now-empty root.
+      expect(existsSync(path.join(second, ".buda-channel-files"))).toBe(false);
+
+      // A later bridge process finds an earlier run's leftovers in a live session's folder.
+      const leftover = path.join(
+        second,
+        ".buda-channel-files",
+        `${"a".repeat(32)}-00000000-0000-4000-8000-000000000000`,
+      );
+      await mkdir(leftover, { recursive: true, mode: 0o700 });
+      await chmod(path.join(second, ".buda-channel-files"), 0o700);
+      const stale = new Date(now - 2 * 86_400_000);
+      await utimes(leftover, stale, stale);
+      const later = new ChannelFileService(
+        dir,
+        () => undefined,
+        () => now,
+        () => [second],
+      );
+      try {
+        await later.sweep();
+        expect(existsSync(path.join(second, ".buda-channel-files"))).toBe(false);
+      } finally {
+        await later.close();
+      }
+    });
+
+    it("revokes a session's transfers at once and removes what it kept in a folder it left", async () => {
+      const first = path.join(dir, "first");
+      await mkdir(first);
+      const session = {};
+      authority = { session, connection: {}, dir: first };
+      const kept = await service.begin({ sessionId: "session", turnId: "kept", files: [] });
+      const keptScope = { sessionId: "session", turnId: "kept", transferId: kept.transferId };
+      await service.commit(keptScope);
+      service.startPrompt("session", keptScope)();
+      await service.release(keptScope);
+      const open = await service.begin({ sessionId: "session", turnId: "open", files: [] });
+      await service.revoke((item) => item.session === session);
+      expect(existsSync(open.outputDirectory)).toBe(false);
+      expect(existsSync(kept.outputDirectory)).toBe(true);
+      await service.forgetSessionDirectory("session", first);
+      expect(existsSync(path.join(first, ".buda-channel-files"))).toBe(false);
     });
   },
 );

@@ -33,6 +33,23 @@ export interface SpawnAndInitializeOptions {
   >;
 }
 
+/**
+ * ACP adapters are usually launched through `npx` on Windows. `npx` resolves
+ * to a `.cmd` shim there, and Node otherwise gives that shim a visible
+ * console window even when the bridge itself is running in the background.
+ */
+export function getAgentSpawnOptions(cwd: string): {
+  cwd: string;
+  stdio: ["pipe", "pipe", "pipe"];
+  windowsHide: true;
+} {
+  return {
+    cwd,
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  };
+}
+
 export interface SpawnedAgent {
   registrySlug: string;
   spawnSpec: SpawnSpec;
@@ -87,8 +104,7 @@ export async function spawnAndInitializeAgent(
         }
       : undefined;
   const child = spawn(spawnSpec.command, spawnSpec.args, {
-    cwd: options.dir,
-    stdio: ["pipe", "pipe", "pipe"],
+    ...getAgentSpawnOptions(options.dir),
     ...(nativeEnv ? { env: nativeEnv } : {}),
   }) as ChildProcessWithoutNullStreams;
   child.stderr.on("data", (chunk: Buffer) => {

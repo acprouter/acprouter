@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
-import { mkdir, open, opendir, realpath, rmdir, unlink } from "node:fs/promises";
+import { mkdir, open, opendir, realpath, rename, rmdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import {
   type BeginChannelFilesInput,
@@ -41,7 +41,68 @@ export interface ChannelFileAuthority {
   /** Actual live session and outer connection identities, never peer-provided IDs. */
   session: object;
   connection: object;
+  /**
+   * The live session's actual working directory (the folder its agent process
+   * was started in). Its transfers live in `<dir>/.buda-channel-files`, so the
+   * agent can read inputs and write outputs without access beyond its own
+   * folder. Defaults to the service's directory.
+   */
+  dir?: string;
 }
+
+const ROOT_NAME = ".buda-channel-files";
+const TRANSFER_NAME = /^[a-f0-9]{32}-[a-f0-9-]{36}$/;
+/** Persistent list of transfer roots in session folders, kept in the service's own root. */
+const REGISTRY_NAME = "roots.json";
+const REGISTRY_MAX_BYTES = 256 * 1024;
+
+export interface ChannelFileServiceOptions {
+  /** Most transfer directories one sweep removes (across all roots). */
+  removalsPerSweep?: number;
+  /** Most registered (not currently open) roots one sweep visits; the rest wait their turn. */
+  registeredRootsPerSweep?: number;
+  /** Most roots the registry remembers. */
+  maxRegisteredRoots?: number;
+  log?: (line: string) => void;
+}
+
+/**
+ * A `.buda-channel-files` root in a session folder, remembered across restarts
+ * so its retained transfers still expire after 24 hours even if no session
+ * opens that folder again. Identities are decimal strings of bigint dev/ino.
+ */
+interface RegisteredRoot {
+  /** Real path of the session folder holding the root (inside the service's directory). */
+  dir: string;
+  dirDev: string;
+  dirIno: string;
+  rootDev: string;
+  rootIno: string;
+  registeredAt: number;
+}
+
+/** One opened `<workdir>/.buda-channel-files`; shared by every session in that folder. */
+interface TransferRoot {
+  /** Real path of the working directory that holds it. */
+  key: string;
+  handle: FileHandle;
+  /** Live transfers and in-flight operations still relying on `handle`. */
+  users: number;
+}
+
+const isRegisteredRoot = (value: unknown): value is RegisteredRoot => {
+  if (!value || typeof value !== "object") return false;
+  const item = value as Record<string, unknown>;
+  return (
+    typeof item.dir === "string" &&
+    path.isAbsolute(item.dir) &&
+    path.normalize(item.dir) === item.dir &&
+    ["dirDev", "dirIno", "rootDev", "rootIno"].every(
+      (key) => typeof item[key] === "string" && /^\d{1,40}$/.test(item[key] as string),
+    ) &&
+    typeof item.registeredAt === "number"
+  );
+};
 
 interface InputFile {
   manifest: ChannelFileManifestItem;
@@ -63,6 +124,7 @@ interface Transfer {
   transferId: string;
   signature: string;
   authority: ChannelFileAuthority;
+  root: TransferRoot;
   directoryName: string;
   directory: FileHandle;
   inputDirectory: FileHandle;
@@ -184,8 +246,12 @@ async function removeOwnedTree(
 
 /** Linux descriptor-relative file transport. Unsupported platforms advertise no capability. */
 export class ChannelFileService {
-  private root: Promise<FileHandle> | undefined;
+  /** Every transfer root this service opened, by working directory real path. */
+  private readonly roots = new Map<string, TransferRoot>();
+  private rootLock: Promise<unknown> = Promise.resolve();
   private readonly transfers = new Map<string, Transfer>();
+  /** Recently revoked transfer IDs, so a late call still learns why (bounded). */
+  private readonly revokedIds = new Set<string>();
   private readonly beginnings = new Map<
     string,
     { signature: string; result: Promise<BeginChannelFilesOutput> }
@@ -194,12 +260,28 @@ export class ChannelFileService {
   private closed = false;
   private sweeping = false;
   private readonly timer: ReturnType<typeof setInterval>;
+  private mainKeyValue: string | undefined;
+  /** Persisted roots in session folders (loaded lazily from `roots.json`). */
+  private registry: RegisteredRoot[] | undefined;
+  /** Where the next sweep resumes in the registry, so every entry gets its turn. */
+  private registryCursor = 0;
+  private readonly removalsPerSweep: number;
+  private readonly registeredRootsPerSweep: number;
+  private readonly maxRegisteredRoots: number;
+  private readonly log: (line: string) => void;
 
   constructor(
     private readonly dir: string,
     private readonly authorityFor: (sessionId: string) => ChannelFileAuthority | undefined,
     private readonly now: () => number = Date.now,
+    /** Working directories of the live sessions, swept for transfers an earlier process left. */
+    private readonly liveDirs: () => Iterable<string> = () => [],
+    options: ChannelFileServiceOptions = {},
   ) {
+    this.removalsPerSweep = options.removalsPerSweep ?? 500;
+    this.registeredRootsPerSweep = options.registeredRootsPerSweep ?? 64;
+    this.maxRegisteredRoots = options.maxRegisteredRoots ?? 256;
+    this.log = options.log ?? (() => undefined);
     this.timer = setInterval(() => void this.sweep().catch(() => undefined), 60_000);
     this.timer.unref();
   }
@@ -220,22 +302,289 @@ export class ChannelFileService {
       transfer.revoked ||
       authority.session !== transfer.authority.session ||
       authority.connection !== transfer.authority.connection ||
+      (authority.dir ?? this.dir) !== (transfer.authority.dir ?? this.dir) ||
       (transfer.state !== "active" && transfer.expiresAt <= this.now())
     )
       throw new ChannelFilesError("SCOPE_REVOKED");
   }
 
-  private rootDirectory() {
-    this.root ??= (async () => {
-      if (!supportsChannelFiles()) throw new ChannelFilesError("UNSUPPORTED_HOST");
-      const cwd = await open(await realpath(this.dir), DIRECTORY_FLAGS);
-      try {
-        return await childDirectory(cwd, ".buda-channel-files", true);
-      } finally {
-        await cwd.close();
+  /** Root opening, sweeping and removal never interleave, so a root is never closed in use. */
+  private withRoots<T>(run: () => Promise<T>): Promise<T> {
+    const result = this.rootLock.then(run);
+    this.rootLock = result.catch(() => undefined);
+    return result;
+  }
+
+  private async mainKey() {
+    this.mainKeyValue ??= await realpath(this.dir);
+    return this.mainKeyValue;
+  }
+
+  /**
+   * Gets or opens (creating 0700 if needed) `<dir>/.buda-channel-files`. A new
+   * root in a session folder is recorded in the registry before it is handed
+   * out, so no transfer is ever created in a root a later process can't find.
+   * Must run inside `withRoots`.
+   */
+  private async openRoot(dir: string): Promise<TransferRoot> {
+    const key = await realpath(dir);
+    const existing = this.roots.get(key);
+    if (existing) return existing;
+    const cwd = await open(key, DIRECTORY_FLAGS);
+    let root: TransferRoot;
+    try {
+      root = { key, handle: await childDirectory(cwd, ROOT_NAME, true), users: 0 };
+      if (key !== (await this.mainKey())) {
+        try {
+          await this.register(root, await cwd.stat({ bigint: true }));
+        } catch (error) {
+          // Not recorded: hand out nothing that could hold files, and leave the folder as found.
+          await this.removeRootIfEmpty(key, root.handle);
+          await root.handle.close().catch(() => undefined);
+          throw error;
+        }
       }
-    })();
-    return this.root;
+    } finally {
+      await cwd.close();
+    }
+    this.roots.set(key, root);
+    return root;
+  }
+
+  /** Opens (creating 0700 if needed) `<dir>/.buda-channel-files` and takes one use of it. */
+  private acquireRoot(dir: string): Promise<TransferRoot> {
+    return this.withRoots(async () => {
+      if (this.closed) throw new ChannelFilesError("SCOPE_REVOKED");
+      if (!supportsChannelFiles()) throw new ChannelFilesError("UNSUPPORTED_HOST");
+      const root = await this.openRoot(dir);
+      root.users += 1;
+      return root;
+    });
+  }
+
+  private releaseRoot(root: TransferRoot) {
+    root.users -= 1;
+  }
+
+  /** The service's own root, which holds the registry; `undefined` if absent and not created. */
+  private async registryRoot(create: boolean) {
+    const key = await this.mainKey();
+    if (!create && !this.roots.has(key) && !existsSync(path.join(key, ROOT_NAME))) return;
+    return this.openRoot(key);
+  }
+
+  /** Loads the registry once; an unreadable or unsafe file counts as empty. Inside `withRoots`. */
+  private async loadRegistry(): Promise<RegisteredRoot[]> {
+    if (this.registry) return this.registry;
+    let entries: RegisteredRoot[] = [];
+    const root = await this.registryRoot(false).catch(() => undefined);
+    if (root) {
+      let handle: FileHandle | undefined;
+      try {
+        handle = await open(descriptorPath(root.handle, REGISTRY_NAME), FILE_READ_FLAGS);
+        const stat = await assertRegularFile(handle);
+        if (stat.uid !== BigInt(process.getuid?.() ?? -1) || stat.size > REGISTRY_MAX_BYTES)
+          throw new ChannelFilesError("UNSAFE_FILE");
+        const parsed = JSON.parse((await handle.readFile()).toString("utf8")) as unknown;
+        const list = (parsed as { roots?: unknown } | null)?.roots;
+        if (Array.isArray(list)) entries = list.filter(isRegisteredRoot);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+          this.log("channel files: ignored an unreadable transfer root registry");
+      } finally {
+        await handle?.close();
+      }
+    }
+    this.registry = entries;
+    return entries;
+  }
+
+  /** Atomically replaces the registry (0600, never through a link); removes it when empty. */
+  private async saveRegistry(entries: RegisteredRoot[]) {
+    this.registry = entries;
+    const root = await this.registryRoot(entries.length > 0);
+    if (!root) return;
+    if (!entries.length) {
+      await unlink(descriptorPath(root.handle, REGISTRY_NAME)).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        },
+      );
+      return;
+    }
+    const temporary = `.${REGISTRY_NAME}.${randomUUID()}.tmp`;
+    const handle = await open(descriptorPath(root.handle, temporary), FILE_CREATE_FLAGS, 0o600);
+    try {
+      await handle.writeFile(JSON.stringify({ version: 1, roots: entries }));
+      await handle.sync();
+      await handle.close();
+      await rename(
+        descriptorPath(root.handle, temporary),
+        descriptorPath(root.handle, REGISTRY_NAME),
+      );
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      await unlink(descriptorPath(root.handle, temporary)).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** Records a session folder's root (inside `withRoots`, before it holds any transfer). */
+  private async register(root: TransferRoot, dirStat: { dev: bigint; ino: bigint }): Promise<void> {
+    const mainKey = await this.mainKey();
+    if (!root.key.startsWith(`${mainKey}${path.sep}`)) {
+      // Never verifiable later (outside the service's folder): swept only while open.
+      this.log("channel files: a transfer root outside the connector folder is not registered");
+      return;
+    }
+    const rootStat = await root.handle.stat({ bigint: true });
+    const entry: RegisteredRoot = {
+      dir: root.key,
+      dirDev: String(dirStat.dev),
+      dirIno: String(dirStat.ino),
+      rootDev: String(rootStat.dev),
+      rootIno: String(rootStat.ino),
+      registeredAt: this.now(),
+    };
+    let entries = (await this.loadRegistry()).filter((item) => item.dir !== entry.dir);
+    if (entries.length >= this.maxRegisteredRoots) entries = await this.compactRegistry(entries);
+    while (entries.length >= this.maxRegisteredRoots) {
+      // Every remembered root still holds files: forget the oldest not open in this process.
+      const victim =
+        [...entries]
+          .sort((a, b) => a.registeredAt - b.registeredAt)
+          .find((item) => !this.roots.has(item.dir)) ?? entries[0];
+      entries = entries.filter((item) => item !== victim);
+      this.log(
+        "channel files: transfer root registry is full; the oldest root is no longer swept after restarts",
+      );
+    }
+    await this.saveRegistry([...entries, entry]);
+  }
+
+  /** Drops entries that fail verification and removes (and drops) empty roots. */
+  private async compactRegistry(entries: RegisteredRoot[]) {
+    const kept: RegisteredRoot[] = [];
+    for (const entry of entries) {
+      if (this.roots.has(entry.dir)) {
+        kept.push(entry);
+        continue;
+      }
+      const handle = await this.openRegisteredRoot(entry);
+      if (!handle) continue;
+      try {
+        if ((await this.removeRootIfEmpty(entry.dir, handle)) === "kept") kept.push(entry);
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+    }
+    return kept;
+  }
+
+  private async unregister(key: string) {
+    const entries = await this.loadRegistry();
+    if (entries.some((item) => item.dir === key))
+      await this.saveRegistry(entries.filter((item) => item.dir !== key));
+  }
+
+  /**
+   * Re-opens a registered root only if it is still exactly the directory this
+   * service created: inside the service's folder, reached without links, a
+   * 0700 directory named `.buda-channel-files` owned by this user, with the
+   * recorded folder and root identities. Anything else returns `undefined`
+   * and is never touched.
+   */
+  private async openRegisteredRoot(entry: RegisteredRoot): Promise<FileHandle | undefined> {
+    let parent: FileHandle | undefined;
+    let root: FileHandle | undefined;
+    try {
+      if (!entry.dir.startsWith(`${await this.mainKey()}${path.sep}`)) return;
+      parent = await open(entry.dir, DIRECTORY_FLAGS);
+      const parentStat = await parent.stat({ bigint: true });
+      if (
+        String(parentStat.dev) !== entry.dirDev ||
+        String(parentStat.ino) !== entry.dirIno ||
+        (await realpath(descriptorPath(parent))) !== entry.dir
+      )
+        return;
+      root = await open(descriptorPath(parent, ROOT_NAME), DIRECTORY_FLAGS);
+      const stat = await root.stat({ bigint: true });
+      if (
+        !stat.isDirectory() ||
+        (stat.mode & 0o777n) !== 0o700n ||
+        stat.uid !== BigInt(process.getuid?.() ?? -1) ||
+        String(stat.dev) !== entry.rootDev ||
+        String(stat.ino) !== entry.rootIno
+      )
+        return;
+      const opened = root;
+      root = undefined;
+      return opened;
+    } catch {
+      return;
+    } finally {
+      await parent?.close().catch(() => undefined);
+      await root?.close().catch(() => undefined);
+    }
+  }
+
+  /**
+   * Removes `<key>/.buda-channel-files` if it is empty and still the directory
+   * `handle` holds. `"gone"`: empty but already removed or replaced, so there
+   * is nothing of ours left to remove.
+   */
+  private async removeRootIfEmpty(
+    key: string,
+    handle: FileHandle,
+  ): Promise<"kept" | "removed" | "gone"> {
+    const empty = await (async () => {
+      for await (const _entry of await opendir(descriptorPath(handle))) return false;
+      return true;
+    })().catch(() => false);
+    if (!empty) return "kept";
+    let cwd: FileHandle | undefined;
+    try {
+      cwd = await open(key, DIRECTORY_FLAGS);
+      const [opened, current] = await Promise.all([
+        handle.stat({ bigint: true }),
+        open(descriptorPath(cwd, ROOT_NAME), DIRECTORY_FLAGS).then(async (child) => {
+          try {
+            return await child.stat({ bigint: true });
+          } finally {
+            await child.close();
+          }
+        }),
+      ]);
+      // Only ever removes the exact (empty) directory this service created.
+      if (opened.dev !== current.dev || opened.ino !== current.ino) return "gone";
+      await rmdir(descriptorPath(cwd, ROOT_NAME));
+      return "removed";
+    } catch (error) {
+      // Refilled since the check: still ours, still holding files.
+      if ((error as NodeJS.ErrnoException).code === "ENOTEMPTY") return "kept";
+      // Already gone or replaced: nothing of ours to remove.
+      return "gone";
+    } finally {
+      await cwd?.close();
+    }
+  }
+
+  /**
+   * Forgets a root nothing uses any more, removing it (and its registry entry)
+   * when empty so a session's folder is left as the agent found it. Must run
+   * inside `withRoots`.
+   */
+  private async pruneRoot(root: TransferRoot) {
+    if (
+      root.users > 0 ||
+      this.roots.get(root.key) !== root ||
+      [...this.transfers.values()].some((transfer) => transfer.root === root)
+    )
+      return;
+    if ((await this.removeRootIfEmpty(root.key, root.handle)) === "kept") return;
+    this.roots.delete(root.key);
+    await root.handle.close().catch(() => undefined);
+    if (root.key !== (await this.mainKey())) await this.unregister(root.key).catch(() => undefined);
   }
 
   private async prepared(transfer: Transfer): Promise<BeginChannelFilesOutput> {
@@ -288,13 +637,14 @@ export class ChannelFileService {
       throw new ChannelFilesError("TOTAL_BYTES_EXCEEDED");
     this.creating += 1;
     const handles: FileHandle[] = [];
-    let root: FileHandle | undefined;
+    let root: TransferRoot | undefined;
+    let owned = false;
     const transferId = randomUUID();
     const directoryName = `${createHash("sha256").update(input.sessionId).digest("hex").slice(0, 32)}-${transferId}`;
     try {
-      root = await this.rootDirectory();
-      await mkdir(descriptorPath(root, directoryName), { mode: 0o700 });
-      const directory = await childDirectory(root, directoryName, false);
+      root = await this.acquireRoot(authority.dir ?? this.dir);
+      await mkdir(descriptorPath(root.handle, directoryName), { mode: 0o700 });
+      const directory = await childDirectory(root.handle, directoryName, false);
       handles.push(directory);
       const inputDirectory = await childDirectory(directory, "in", true);
       handles.push(inputDirectory);
@@ -321,6 +671,7 @@ export class ChannelFileService {
         transferId,
         signature,
         authority,
+        root,
         directoryName,
         directory,
         inputDirectory,
@@ -337,11 +688,20 @@ export class ChannelFileService {
       };
       this.check(transfer);
       this.transfers.set(transferId, transfer);
+      owned = true;
       return await this.prepared(transfer);
     } catch (error) {
-      this.transfers.delete(transferId);
+      if (owned) {
+        // Registered: disposal owns its handles, directory and use of the root.
+        const registered = this.transfers.get(transferId);
+        if (registered) await this.disposeTransfer(registered);
+        throw error;
+      }
       await Promise.all(handles.map((handle) => handle.close().catch(() => undefined)));
-      if (root) await removeOwnedTree(root, directoryName);
+      if (root) {
+        await removeOwnedTree(root.handle, directoryName);
+        this.releaseRoot(root);
+      }
       throw error;
     } finally {
       this.creating -= 1;
@@ -351,6 +711,8 @@ export class ChannelFileService {
   private transfer(input: ChannelFilesScope) {
     ChannelFilesScopeSchema.parse(input);
     const transfer = this.transfers.get(input.transferId);
+    if (!transfer && this.revokedIds.has(input.transferId))
+      throw new ChannelFilesError("SCOPE_REVOKED");
     if (!transfer || transfer.sessionId !== input.sessionId || transfer.turnId !== input.turnId)
       throw new ChannelFilesError("TRANSFER_UNAVAILABLE");
     this.check(transfer);
@@ -583,9 +945,79 @@ export class ChannelFileService {
       }
     } finally {
       await Promise.all(handles.map((handle) => handle.close().catch(() => undefined)));
-      if (this.root && !retainDirectory)
-        await removeOwnedTree(await this.root, transfer.directoryName);
+      try {
+        if (!retainDirectory) await removeOwnedTree(transfer.root.handle, transfer.directoryName);
+      } finally {
+        this.releaseRoot(transfer.root);
+      }
     }
+  }
+
+  /**
+   * Ends every live transfer whose authority matches at once — its session
+   * ended or moved to another folder, or its outer connection closed — and
+   * removes its directory, instead of leaving it writable until the next sweep.
+   */
+  async revoke(matches: (authority: ChannelFileAuthority) => boolean) {
+    await this.endTransfers(
+      [...this.transfers.values()].filter((transfer) => matches(transfer.authority)),
+    );
+  }
+
+  private async endTransfers(ended: Transfer[]) {
+    if (!ended.length) return;
+    for (const transfer of ended) {
+      this.revokedIds.add(transfer.transferId);
+      if (this.revokedIds.size > 256)
+        this.revokedIds.delete(this.revokedIds.values().next().value as string);
+    }
+    await Promise.all(ended.map((transfer) => this.disposeTransfer(transfer)));
+    await this.withRoots(async () => {
+      for (const root of new Set(ended.map((transfer) => transfer.root)))
+        await this.pruneRoot(root);
+    });
+  }
+
+  /**
+   * A session left `dir` (it now runs elsewhere): also removes the released
+   * transfers it kept there for a follow-up turn, which can no longer use them.
+   */
+  async forgetSessionDirectory(sessionId: string, dir: string) {
+    const prefix = `${createHash("sha256").update(sessionId).digest("hex").slice(0, 32)}-`;
+    const key = await realpath(dir).catch(() => undefined);
+    await this.endTransfers(
+      [...this.transfers.values()].filter(
+        (transfer) => transfer.sessionId === sessionId && transfer.root.key === key,
+      ),
+    );
+    if (!key || this.closed) return;
+    // Also a folder whose transfers an earlier bridge process left behind.
+    if (!this.roots.has(key) && existsSync(path.join(key, ROOT_NAME)))
+      await this.acquireRoot(key).then(
+        (root) => this.releaseRoot(root),
+        () => undefined,
+      );
+    await this.withRoots(async () => {
+      const root = this.roots.get(key);
+      if (!root) return;
+      const live = new Set([...this.transfers.values()].map((item) => item.directoryName));
+      const names: string[] = [];
+      try {
+        for await (const entry of await opendir(descriptorPath(root.handle))) {
+          if (names.length >= 1000) break;
+          if (
+            entry.name.startsWith(prefix) &&
+            TRANSFER_NAME.test(entry.name) &&
+            !live.has(entry.name)
+          )
+            names.push(entry.name);
+        }
+        for (const name of names) await removeOwnedTree(root.handle, name);
+      } catch {
+        // An unreadable root is left to the next sweep.
+      }
+      await this.pruneRoot(root);
+    });
   }
 
   async sweep() {
@@ -603,27 +1035,94 @@ export class ChannelFileService {
           await this.disposeTransfer(transfer);
         }
       }
-      if (!this.root && !existsSync(path.join(this.dir, ".buda-channel-files"))) return;
-      const root = await this.rootDirectory();
-      const live = new Set([...this.transfers.values()].map((item) => item.directoryName));
-      let scanned = 0;
-      for await (const entry of await opendir(descriptorPath(root))) {
-        if (++scanned > 1000) break;
-        if (live.has(entry.name) || !/^[a-f0-9]{32}-[a-f0-9-]{36}$/.test(entry.name)) continue;
-        let directory: FileHandle | undefined;
-        try {
-          directory = await childDirectory(root, entry.name, false);
-          const stat = await directory.stat();
-          if (this.now() - stat.mtimeMs > SETTLED_RETENTION_MS)
-            await removeOwnedTree(root, entry.name);
-        } catch {
-          // A changed or invalid entry never authorizes following a different path.
-        } finally {
-          await directory?.close();
-        }
+      // Roots this service opened (including folders a session has since
+      // left) plus any a live session's folder still holds from earlier runs.
+      for (const dir of new Set([this.dir, ...this.liveDirs()])) {
+        if (this.closed) return;
+        if (!existsSync(path.join(dir, ROOT_NAME))) continue;
+        await this.acquireRoot(dir).then(
+          (root) => this.releaseRoot(root),
+          () => undefined,
+        );
       }
+      await this.withRoots(async () => {
+        const budget = { removals: this.removalsPerSweep };
+        await this.sweepRegistered(budget);
+        const mainKey = await this.mainKey();
+        // The service's own root (holding the registry) is pruned last.
+        const roots = [...this.roots.values()].sort(
+          (a, b) => Number(a.key === mainKey) - Number(b.key === mainKey),
+        );
+        for (const root of roots) {
+          if (this.closed) return;
+          await this.sweepRoot(root.handle, budget).catch(() => undefined);
+          await this.pruneRoot(root);
+        }
+      });
     } finally {
       this.sweeping = false;
+    }
+  }
+
+  /**
+   * Sweeps roots recorded by earlier processes that no session has opened in
+   * this one — found only through the registry, never by scanning the
+   * workspace. Visits a bounded batch per sweep; entries that no longer verify
+   * are forgotten untouched, and emptied roots are removed and forgotten.
+   * Must run inside `withRoots`.
+   */
+  private async sweepRegistered(budget: { removals: number }) {
+    const entries = await this.loadRegistry();
+    const pending = entries.filter((entry) => !this.roots.has(entry.dir));
+    if (!pending.length) return;
+    const start = this.registryCursor % pending.length;
+    const batch = [...pending.slice(start), ...pending.slice(0, start)].slice(
+      0,
+      this.registeredRootsPerSweep,
+    );
+    this.registryCursor = start + batch.length;
+    const forgotten = new Set<RegisteredRoot>();
+    for (const entry of batch) {
+      if (this.closed) break;
+      const handle = await this.openRegisteredRoot(entry);
+      if (!handle) {
+        forgotten.add(entry);
+        this.log("channel files: forgot a registered transfer root that no longer verifies");
+        continue;
+      }
+      try {
+        await this.sweepRoot(handle, budget).catch(() => undefined);
+        if ((await this.removeRootIfEmpty(entry.dir, handle)) !== "kept") forgotten.add(entry);
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+    }
+    if (forgotten.size)
+      await this.saveRegistry(
+        (await this.loadRegistry()).filter((entry) => !forgotten.has(entry)),
+      ).catch(() => undefined);
+  }
+
+  /** Removes expired bridge-owned transfer directories in one root, within `budget`. */
+  private async sweepRoot(root: FileHandle, budget: { removals: number }) {
+    const live = new Set([...this.transfers.values()].map((item) => item.directoryName));
+    let scanned = 0;
+    for await (const entry of await opendir(descriptorPath(root))) {
+      if (++scanned > 1000 || budget.removals <= 0) break;
+      if (live.has(entry.name) || !TRANSFER_NAME.test(entry.name)) continue;
+      let directory: FileHandle | undefined;
+      try {
+        directory = await childDirectory(root, entry.name, false);
+        const stat = await directory.stat();
+        if (this.now() - stat.mtimeMs > SETTLED_RETENTION_MS) {
+          budget.removals -= 1;
+          await removeOwnedTree(root, entry.name);
+        }
+      } catch {
+        // A changed or invalid entry never authorizes following a different path.
+      } finally {
+        await directory?.close();
+      }
     }
   }
 
@@ -634,6 +1133,17 @@ export class ChannelFileService {
     await Promise.all(
       [...this.transfers.values()].map((transfer) => this.disposeTransfer(transfer)),
     );
-    if (this.root) await (await this.root).close();
+    await this.withRoots(async () => {
+      const mainKey = await this.mainKey().catch(() => undefined);
+      const roots = [...this.roots.values()].sort(
+        (a, b) => Number(a.key === mainKey) - Number(b.key === mainKey),
+      );
+      for (const root of roots) await this.pruneRoot(root).catch(() => undefined);
+      // Roots still holding retained transfers stay on disk for the next sweep.
+      await Promise.all(
+        [...this.roots.values()].map((root) => root.handle.close().catch(() => undefined)),
+      );
+      this.roots.clear();
+    });
   }
 }
