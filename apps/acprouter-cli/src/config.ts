@@ -126,15 +126,18 @@ export interface HeartbeatInfo {
   updatedAt: string;
   /** Whether the ACP WebSocket to the Router is attached right now — diagnostic only; staleness of `updatedAt`, not this flag, decides `running` vs `unresponsive`. */
   connected: boolean;
+  /** Bridges installed before version reporting omit this field. */
+  version?: string;
 }
 
 /** Best-effort — a heartbeat write failing is never worth crashing the bridge over. */
-export function writeHeartbeat(home: string, connected: boolean): void {
+export function writeHeartbeat(home: string, connected: boolean, version: string): void {
   try {
     const info: HeartbeatInfo = {
       pid: process.pid,
       updatedAt: new Date().toISOString(),
       connected,
+      version,
     };
     writeFileSync(heartbeatFilePath(home), JSON.stringify(info, null, 2));
   } catch {
@@ -148,7 +151,13 @@ export function readHeartbeat(home: string): HeartbeatInfo | null {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8"));
     if (typeof parsed?.pid !== "number" || typeof parsed?.updatedAt !== "string") return null;
-    return { pid: parsed.pid, updatedAt: parsed.updatedAt, connected: Boolean(parsed.connected) };
+    if (typeof parsed.connected !== "boolean") return null;
+    return {
+      pid: parsed.pid,
+      updatedAt: parsed.updatedAt,
+      connected: parsed.connected,
+      version: typeof parsed.version === "string" ? parsed.version : undefined,
+    };
   } catch {
     return null;
   }
@@ -161,6 +170,24 @@ export function readDeviceConfig(home: string): DeviceConfig | null {
     return JSON.parse(readFileSync(path, "utf8")) as DeviceConfig;
   } catch {
     return null;
+  }
+}
+
+export function hasEnrollment(config: DeviceConfig | null): boolean {
+  if (
+    !config ||
+    typeof config.machineId !== "string" ||
+    !config.machineId ||
+    typeof config.dir !== "string" ||
+    !config.dir ||
+    typeof config.server !== "string"
+  )
+    return false;
+  try {
+    const url = new URL(config.server);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
   }
 }
 

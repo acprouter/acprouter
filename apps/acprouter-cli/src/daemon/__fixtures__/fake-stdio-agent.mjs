@@ -7,14 +7,19 @@
 // JSON-RPC, without the cost/nondeterminism of a real LLM call (that's tier
 // 3, done separately against the actual installed `claude` CLI).
 
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 const rl = createInterface({ input: process.stdin, terminal: false });
 const statePath = join(process.cwd(), ".fake-stdio-session.json");
 const eventsPath = join(process.cwd(), ".fake-stdio-events.jsonl");
-const sessionId = "sess_fake_stdio_1";
+// `--unique-sessions`: every process owns its own conversation id, and
+// `session/load` adopts whichever id it is asked for, so one bridge can keep
+// many of these at once (the session-lifecycle tests count them).
+const uniqueSessions = process.argv.includes("--unique-sessions");
+let sessionId = uniqueSessions ? `sess_fake_${process.pid}` : "sess_fake_stdio_1";
 let turns = 0;
 let policy = "default";
 let mode = "default";
@@ -43,6 +48,12 @@ function record(method, params) {
   appendFileSync(eventsPath, `${JSON.stringify({ method, params, pid: process.pid })}\n`);
 }
 record("spawn");
+// `--grandchild`: like `npx` → adapter → the agent's own server, this process
+// starts a long-lived child of its own, which must not outlive it.
+if (process.argv.includes("--grandchild")) {
+  const grandchild = spawn("sleep", ["600"], { stdio: "ignore" });
+  record("grandchild", { grandchildPid: grandchild.pid });
+}
 
 function sessionResponse(params) {
   return {
@@ -68,6 +79,7 @@ function send(message) {
 }
 
 let nextRequestId = 9000;
+let cancelTurn = () => {};
 const pending = new Map();
 
 function requestClient(method, params, cancelOnFile) {
@@ -123,7 +135,12 @@ rl.on("line", async (line) => {
         // what reaches the Router, rather than something invented or
         // defaulted along the way.
         agentCapabilities: {
-          loadSession: !process.argv.includes("--no-load"),
+          loadSession:
+            !process.argv.includes("--no-load") && !process.argv.includes("--resume-only"),
+          // `--resume-only`: like an agent that reattaches via `session/resume` only.
+          ...(process.argv.includes("--resume-only")
+            ? { sessionCapabilities: { resume: {} } }
+            : {}),
           promptCapabilities: { image: true, embeddedContext: true },
         },
         authMethods: [],
@@ -152,8 +169,13 @@ rl.on("line", async (line) => {
     return;
   }
 
-  if (message.method === "session/load") {
+  if (message.method === "session/load" || message.method === "session/resume") {
     record(message.method, message.params);
+    if (uniqueSessions) {
+      sessionId = message.params.sessionId;
+      send({ jsonrpc: "2.0", id: message.id, result: sessionResponse(message.params) });
+      return;
+    }
     if (!existsSync(statePath) || message.params.sessionId !== sessionId) {
       send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "unknown session" } });
       return;
@@ -241,11 +263,59 @@ rl.on("line", async (line) => {
     return;
   }
 
+  if (message.method === "session/cancel") {
+    record(message.method, message.params);
+    cancelTurn();
+    return;
+  }
+
   if (message.method === "session/prompt") {
     record(message.method, message.params);
     const { sessionId } = message.params;
     turns += 1;
     save();
+    // Like an agent allowed to write only inside its own working folder (Codex
+    // workspace-write, Claude Code accept-edits): it reads a channel's input
+    // and writes a generated file for `[send:]`, but refuses any path outside cwd.
+    const channelTask = message.params.prompt
+      .map((content) => (content.text?.startsWith("channel-files ") ? content.text : null))
+      .find(Boolean);
+    if (channelTask) {
+      const { input, outputDirectory } = JSON.parse(channelTask.slice("channel-files ".length));
+      const workspace = `${realpathSync(process.cwd())}/`;
+      const inside = (target) => realpathSync(target).startsWith(workspace);
+      if (!inside(input) || !inside(outputDirectory)) {
+        record("channel-files-refused", { input, outputDirectory });
+      } else {
+        writeFileSync(
+          join(outputDirectory, "result.txt"),
+          `processed: ${readFileSync(input, "utf8")}`,
+        );
+        record("channel-files-written", { input, outputDirectory });
+      }
+    }
+    // Like Claude Code's background-task runner: a tool shell that outlives the
+    // turn, and that the agent's own interrupt never stops.
+    const shellPrompt = message.params.prompt.find((content) =>
+      ["background-shell", "background-shell-then-wait"].includes(content.text),
+    );
+    if (shellPrompt) {
+      const shell = spawn("/bin/sh", ["-c", "sleep 300; echo done"], { stdio: "ignore" });
+      record("tool-shell", { shellPid: shell.pid });
+      if (shellPrompt.text === "background-shell-then-wait")
+        await new Promise((resolve) => {
+          cancelTurn = resolve;
+        });
+      cancelTurn = () => {};
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: {
+          stopReason: shellPrompt.text === "background-shell-then-wait" ? "cancelled" : "end_turn",
+        },
+      });
+      return;
+    }
     const cancellationPrompt = message.params.prompt.find((content) =>
       ["cancel-parallel-forms", "cancel-parallel-permissions"].includes(content.text),
     );

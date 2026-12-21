@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { computeReconnectDelay, nextBackoffMs } from "./bridge-connection";
+import { computeReconnectDelay, deniedResumeDelayMs, nextBackoffMs } from "./bridge-connection";
 
 const wsConstructorCalls = vi.hoisted(
   () => [] as Array<{ url: string; options: unknown; socket: import("node:events").EventEmitter }>,
@@ -53,6 +53,17 @@ describe("computeReconnectDelay", () => {
   it("produces varying delays across calls — proves jitter is actually applied, not a no-op", () => {
     const delays = new Set(Array.from({ length: 50 }, () => computeReconnectDelay(false, 8000)));
     expect(delays.size).toBeGreaterThan(1);
+  });
+});
+
+describe("deniedResumeDelayMs", () => {
+  it("lets the first refusal resume at once, then doubles from 30 s up to 15 min", () => {
+    expect(deniedResumeDelayMs(1)).toBe(0);
+    expect(deniedResumeDelayMs(2)).toBe(30_000);
+    expect(deniedResumeDelayMs(3)).toBe(60_000);
+    expect(deniedResumeDelayMs(6)).toBe(480_000);
+    expect(deniedResumeDelayMs(7)).toBe(900_000);
+    expect(deniedResumeDelayMs(50)).toBe(900_000);
   });
 });
 
@@ -149,6 +160,26 @@ describe("startBridgeConnection — host-controlled suspension", () => {
   };
   const revoked = (code: number) => code !== 4003;
 
+  it("publishes the disconnect immediately when an attached transport is suspended", async () => {
+    wsConstructorCalls.length = 0;
+    const { startBridgeConnection } = await import("./bridge-connection");
+    const onConnectionChange = vi.fn();
+    const handle = startBridgeConnection(
+      { ...config, shouldReconnect: revoked, onConnectionChange },
+      () => {},
+    );
+    try {
+      const socket = wsConstructorCalls[0].socket;
+      socket.emit("open");
+      expect(handle.isConnected()).toBe(true);
+      socket.emit("close", 4003, Buffer.from("revoked"));
+      expect(handle.isConnected()).toBe(false);
+      expect(onConnectionChange.mock.calls).toEqual([[true], [false]]);
+    } finally {
+      await handle.stop();
+    }
+  });
+
   it("stops redialing when the host closes with a code it should not retry, until resumed", async () => {
     vi.useFakeTimers();
     try {
@@ -169,6 +200,60 @@ describe("startBridgeConnection — host-controlled suspension", () => {
       expect(wsConstructorCalls).toHaveLength(2);
       handle.resume(); // not suspended any more: no extra dial
       expect(wsConstructorCalls).toHaveLength(2);
+      await handle.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits longer and longer before redialing a host that keeps refusing it, instead of every heartbeat", async () => {
+    vi.useFakeTimers();
+    try {
+      wsConstructorCalls.length = 0;
+      const lines: string[] = [];
+      const { startBridgeConnection } = await import("./bridge-connection");
+      const handle = startBridgeConnection({ ...config, shouldReconnect: revoked }, (line) =>
+        lines.push(line),
+      );
+      const refuse = () =>
+        wsConstructorCalls
+          .at(-1)
+          ?.socket.emit("close", 4003, Buffer.from("Connector access denied"));
+      // A heartbeat calls resume() every 5 s.
+      const heartbeatsFor = async (ms: number) => {
+        for (let waited = 0; waited < ms; waited += 5_000) {
+          handle.resume();
+          await vi.advanceTimersByTimeAsync(5_000);
+        }
+      };
+
+      refuse();
+      handle.resume(); // the first refusal may be a revoke undone a moment later
+      expect(wsConstructorCalls).toHaveLength(2);
+
+      refuse();
+      expect(lines.at(-1)).toBe(
+        "bridge closed by server (4003 Connector access denied); waiting to resume (refused 2 times in a row; next try in 30s at the earliest)",
+      );
+      await heartbeatsFor(25_000);
+      expect(wsConstructorCalls).toHaveLength(2);
+      await heartbeatsFor(10_000);
+      expect(wsConstructorCalls).toHaveLength(3);
+
+      refuse();
+      await heartbeatsFor(55_000);
+      expect(wsConstructorCalls).toHaveLength(3);
+      await heartbeatsFor(10_000);
+      expect(wsConstructorCalls).toHaveLength(4);
+
+      // Ten minutes of heartbeats against a host that keeps refusing: a
+      // handful of dials, not one per heartbeat (120).
+      const before = wsConstructorCalls.length;
+      for (let i = 0; i < 4; i += 1) {
+        refuse();
+        await heartbeatsFor(150_000);
+      }
+      expect(wsConstructorCalls.length - before).toBeLessThanOrEqual(3);
       await handle.stop();
     } finally {
       vi.useRealTimers();

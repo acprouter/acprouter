@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
+export const CLI_PACKAGE_PATH = fileURLToPath(new URL("../package.json", import.meta.url));
+
 /**
  * Reads this package's own version from its `package.json`. `../package.json`
  * relative to this module resolves correctly in both dev (`src/version.ts` →
@@ -10,8 +12,7 @@ import { fileURLToPath } from "node:url";
  */
 export function resolveCliVersion(): string {
   try {
-    const pkgPath = fileURLToPath(new URL("../package.json", import.meta.url));
-    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: string };
+    const pkg = JSON.parse(readFileSync(CLI_PACKAGE_PATH, "utf8")) as { version?: string };
     return typeof pkg.version === "string" ? pkg.version : "0.0.0";
   } catch {
     return "0.0.0";

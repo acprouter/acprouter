@@ -1,5 +1,11 @@
 import { resolveAcprouterHome } from "../config";
-import { DEFAULT_STOP_TIMEOUT_MS, type StopResult, stopDaemon } from "../daemon/local-daemon";
+import {
+  DEFAULT_STOP_TIMEOUT_MS,
+  resolveLocalDaemonState,
+  type StopResult,
+  stopDaemon,
+} from "../daemon/local-daemon";
+import { readPersistentServiceStatus, stopPersistentService } from "../daemon/service-manager";
 import { printError, printResult } from "../output";
 
 export interface StopOptions {
@@ -20,6 +26,28 @@ function parseSeconds(raw: string | undefined, fallbackMs: number): number {
 export async function runStop(options: StopOptions): Promise<void> {
   const home = resolveAcprouterHome(options.home);
   try {
+    const service = readPersistentServiceStatus();
+    if (service.installed) {
+      const result = stopPersistentService();
+      if (resolveLocalDaemonState(home).pidInfo) {
+        await stopDaemon({
+          home,
+          timeoutMs: parseSeconds(options.timeout, DEFAULT_STOP_TIMEOUT_MS),
+          force: options.force,
+          killTimeoutMs: parseSeconds(options.killTimeout, 3000),
+        });
+      }
+      printResult(
+        {
+          action: "stopped" as const,
+          manager: result.manager,
+          definitionPath: result.definitionPath,
+        },
+        options,
+        (r) => [`Stopped ACP Router service (${r.manager}).`],
+      );
+      return;
+    }
     const result = await stopDaemon({
       home,
       timeoutMs: parseSeconds(options.timeout, DEFAULT_STOP_TIMEOUT_MS),

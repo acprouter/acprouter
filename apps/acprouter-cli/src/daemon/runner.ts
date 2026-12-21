@@ -1,4 +1,4 @@
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import {
   ensureAcprouterHome,
   HEARTBEAT_INTERVAL_MS,
@@ -8,8 +8,9 @@ import {
   resolveAcprouterHome,
   writeHeartbeat,
 } from "../config";
+import { resolveCliVersion } from "../version";
 import { startBridgeConnection } from "./bridge-connection";
-import { rotateLogIfNeeded } from "./local-daemon";
+import { foregroundStopPath, rotateLogIfNeeded } from "./local-daemon";
 
 function timestamp(): string {
   return new Date().toISOString();
@@ -24,7 +25,7 @@ function timestamp(): string {
  * process lives, so `machines.list`'s `status` reflects whether the bridge
  * is actually connected right now, not just whether it was once redeemed.
  */
-export function runBridgeProcess(): void {
+export function runBridgeProcess(foreground: boolean): void {
   const home = resolveAcprouterHome();
   ensureAcprouterHome(home);
   const logPath = logFilePath(home);
@@ -39,10 +40,8 @@ export function runBridgeProcess(): void {
     }
   };
 
-  writeFileSync(
-    pidFilePath(home),
-    JSON.stringify({ pid: process.pid, startedAt: timestamp() }, null, 2),
-  );
+  const pidInfo = { pid: process.pid, startedAt: timestamp(), foreground };
+  writeFileSync(pidFilePath(home), JSON.stringify(pidInfo, null, 2));
 
   // Written immediately (before either branch below) and every
   // `HEARTBEAT_INTERVAL_MS` after — `resolveBridgeStatus` treats a heartbeat
@@ -54,11 +53,28 @@ export function runBridgeProcess(): void {
   // the real bridge's `isConnected` once one exists (not in the "idling, no
   // config yet" branch).
   let isConnectedNow: () => boolean = () => false;
-  writeHeartbeat(home, false);
+  // Read once. A CLI upgrade on disk must not change a running bridge's version.
+  const version = resolveCliVersion();
+  const reportConnection = (connected: boolean) => writeHeartbeat(home, connected, version);
+  reportConnection(false);
   const heartbeatTimer = setInterval(
-    () => writeHeartbeat(home, isConnectedNow()),
+    () => reportConnection(isConnectedNow()),
     HEARTBEAT_INTERVAL_MS,
   );
+
+  function listenForShutdown(shutdown: (reason: string) => void) {
+    process.on("SIGTERM", () => shutdown("SIGTERM"));
+    process.on("SIGINT", () => shutdown("SIGINT"));
+    if (process.platform === "win32" && foreground) {
+      const request = foregroundStopPath(pidFilePath(home), pidInfo);
+      const timer = setInterval(() => {
+        if (!existsSync(request)) return;
+        clearInterval(timer);
+        shutdown("stop");
+      }, 200);
+      timer.unref();
+    }
+  }
 
   const config = readDeviceConfig(home);
   if (!config) {
@@ -73,8 +89,7 @@ export function runBridgeProcess(): void {
       clearInterval(heartbeatTimer);
       process.exit(0);
     };
-    process.on("SIGTERM", () => shutdown("SIGTERM"));
-    process.on("SIGINT", () => shutdown("SIGINT"));
+    listenForShutdown(shutdown);
     return;
   }
 
@@ -88,6 +103,7 @@ export function runBridgeProcess(): void {
       intendedAgentSlug: config.intendedAgentSlug,
       authStatus: config.authStatus,
       bridgeCredential: config.bridgeCredential,
+      onConnectionChange: reportConnection,
     },
     log,
   );
@@ -105,6 +121,5 @@ export function runBridgeProcess(): void {
       .catch(() => undefined)
       .finally(() => process.exit(0));
   };
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-  process.on("SIGINT", () => shutdown("SIGINT"));
+  listenForShutdown(shutdown);
 }

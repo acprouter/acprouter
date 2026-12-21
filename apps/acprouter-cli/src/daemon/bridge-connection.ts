@@ -15,7 +15,7 @@ import { streamFromWebSocket } from "@acprouter/core/acp-ws-stream";
 import { startWebSocketKeepalive } from "@acprouter/core/ws-keepalive";
 import { WebSocket } from "ws";
 import type { AuthStatus } from "../config";
-import { createBridgeAgentApp } from "./bridge-agent";
+import { type BridgeAgentDeps, createBridgeAgentApp } from "./bridge-agent";
 import { toBridgeWebSocketHeaders, toBridgeWebSocketUrl } from "./bridge-url";
 
 const INITIAL_BACKOFF_MS = 1000;
@@ -37,6 +37,23 @@ export function computeReconnectDelay(hadOpenConnection: boolean, backoffMs: num
   return Math.max(hadOpenConnection ? 250 : 500, Math.round(base + jitter));
 }
 
+/** A host that refused this machine again right after a resume is not asked again before this. */
+const DENIED_RESUME_INITIAL_MS = 30_000;
+/** ... and never waits longer than this between attempts, so restored access is picked up. */
+const DENIED_RESUME_MAX_MS = 15 * 60_000;
+
+/**
+ * How long after its `deniedInARow`-th consecutive refusal a suspended bridge
+ * ignores `resume()`. The first refusal can follow a real revoke that is
+ * undone a moment later, so it may resume on the very next heartbeat; every
+ * further refusal without the host accepting this machine in between doubles
+ * the wait (30 s, 1 min, 2 min … capped at 15 min).
+ */
+export function deniedResumeDelayMs(deniedInARow: number): number {
+  if (deniedInARow <= 1) return 0;
+  return Math.min(DENIED_RESUME_INITIAL_MS * 2 ** (deniedInARow - 2), DENIED_RESUME_MAX_MS);
+}
+
 export function nextBackoffMs(hadOpenConnection: boolean, backoffMs: number): number {
   return hadOpenConnection ? INITIAL_BACKOFF_MS : Math.min(backoffMs * 2, MAX_BACKOFF_MS);
 }
@@ -46,7 +63,11 @@ export interface BridgeConnectionHandle {
   stop(): Promise<void>;
   /** Whether the ACP handshake is currently attached to a live socket — diagnostic only, read by `runner.ts`'s heartbeat writer. */
   isConnected(): boolean;
-  /** Redials a bridge that `shouldReconnect` suspended. No-op otherwise. */
+  /**
+   * Redials a bridge that `shouldReconnect` suspended. No-op otherwise, and
+   * also while the bridge is waiting out repeated refusals (see
+   * `deniedResumeDelayMs`) — callers may call it on every heartbeat.
+   */
   resume(): void;
 }
 
@@ -73,6 +94,10 @@ export interface BridgeConnectionConfig {
    * Omitted: every close is retried, as before.
    */
   shouldReconnect?: (closeCode: number) => boolean;
+  /** Forwarded to `createBridgeAgentApp`; see `BridgeAgentDeps.resolveSessionDir`. */
+  resolveSessionDir?: BridgeAgentDeps["resolveSessionDir"];
+  /** Report transport transitions between periodic heartbeats. */
+  onConnectionChange?: (connected: boolean) => void;
 }
 
 /**
@@ -95,19 +120,32 @@ export function startBridgeConnection(
 ): BridgeConnectionHandle {
   const url = config.url ?? toBridgeWebSocketUrl(config.server, config.machineId);
   const headers = config.headers ?? toBridgeWebSocketHeaders(config.bridgeCredential);
+  let stopped = false;
+  let suspended = false;
+  /** Consecutive suspensions without the host accepting this machine in between. */
+  let deniedInARow = 0;
+  let resumeNotBefore = 0;
   const bridgeAgent = createBridgeAgentApp({
     dir: config.dir,
     registrySlug: config.intendedAgentSlug,
     authStatus: config.authStatus ?? null,
     log,
+    resolveSessionDir: config.resolveSessionDir,
+    // The host only sends `initialize` to a machine it accepted.
+    onRouterInitialize: () => {
+      deniedInARow = 0;
+    },
   });
   const agentApp = bridgeAgent.app;
 
-  let stopped = false;
-  let suspended = false;
   let backoffMs = INITIAL_BACKOFF_MS;
   let currentSocket: WebSocket | null = null;
   let connectionAttached = false;
+  function setAttached(attached: boolean) {
+    if (connectionAttached === attached) return;
+    connectionAttached = attached;
+    config.onConnectionChange?.(attached);
+  }
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   /**
@@ -129,7 +167,7 @@ export function startBridgeConnection(
   function connect(): void {
     if (stopped) return;
     log(`bridge connecting to ${url}`);
-    connectionAttached = false;
+    setAttached(false);
     const socket = new WebSocket(url, headers ? { headers } : undefined);
     currentSocket = socket;
 
@@ -145,7 +183,7 @@ export function startBridgeConnection(
       log("bridge connected; ACP agent handshake starting");
       const stream = streamFromWebSocket(socket);
       const connection = agentApp.connect(stream);
-      connectionAttached = true;
+      setAttached(true);
       // task #11, acceptance criterion 4, spec §5.5a — mutual with the
       // Router's own keepalive on this same socket (`machine-bridge-connection.ts`):
       // this side pings the Router so a dead/unresponsive Router is detected
@@ -156,7 +194,10 @@ export function startBridgeConnection(
         .catch(() => undefined)
         .finally(() => {
           stopKeepalive();
-          if (currentSocket === socket) currentSocket = null;
+          if (currentSocket === socket) {
+            currentSocket = null;
+            setAttached(false);
+          }
           scheduleReconnect("acp connection closed", true);
         });
     });
@@ -171,15 +212,34 @@ export function startBridgeConnection(
     socket.once("close", (code, reasonBuf) => {
       if (currentSocket !== socket) return; // superseded by a newer attempt already
       currentSocket = null;
+      const wasAttached = connectionAttached;
+      setAttached(false);
       // Registered before the ACP stream's own close listener, so this runs
       // before `connection.closed` settles and its reconnect sees `suspended`.
       if (config.shouldReconnect && !config.shouldReconnect(code)) {
         suspended = true;
+        deniedInARow += 1;
+        const waitMs = deniedResumeDelayMs(deniedInARow);
+        resumeNotBefore = Date.now() + waitMs;
         const reason = reasonBuf.toString("utf8");
-        log(`bridge closed by server (${code}${reason ? ` ${reason}` : ""}); waiting to resume`);
+        log(
+          `bridge closed by server (${code}${reason ? ` ${reason}` : ""}); waiting to resume` +
+            (waitMs
+              ? ` (refused ${deniedInARow} times in a row; next try in ${Math.round(waitMs / 1000)}s at the earliest)`
+              : ""),
+        );
+        // This machine may not host any more: its agents must not keep running
+        // (or holding memory) for conversations it can no longer serve. They
+        // are restored from their saved state if access comes back.
+        void bridgeAgent
+          .closeAllSessions()
+          .then((ended) => {
+            if (ended) log(`ended ${ended} agent process(es) after the host ended access`);
+          })
+          .catch((error) => log(`could not end agent processes: ${String(error)}`));
         return;
       }
-      if (!connectionAttached) {
+      if (!wasAttached) {
         // Closed before the ACP layer ever attached (connection refused, DNS
         // failure, TLS error, or the Router rejected us pre-handshake) — the
         // `connection.closed` handler above never got wired, so nothing else
@@ -205,7 +265,7 @@ export function startBridgeConnection(
       });
     },
     resume() {
-      if (stopped || !suspended) return;
+      if (stopped || !suspended || Date.now() < resumeNotBefore) return;
       suspended = false;
       backoffMs = INITIAL_BACKOFF_MS;
       log("bridge resuming");

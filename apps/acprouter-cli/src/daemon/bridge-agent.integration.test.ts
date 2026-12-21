@@ -1,10 +1,28 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  type BeginChannelFilesOutput,
+  CHANNEL_FILE_METHODS,
+  type ReadChannelFileOutput,
+} from "@acprouter/contract";
 import * as acp from "@agentclientprotocol/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type BridgeAgentHandle, createBridgeAgentApp } from "./bridge-agent";
+import { supportsChannelFiles } from "./channel-files";
 
 const FIXTURE_PATH = fileURLToPath(new URL("./__fixtures__/fake-stdio-agent.mjs", import.meta.url));
 const FAKE_SLUG = "fake-stdio-agent";
@@ -1147,6 +1165,470 @@ describe("createBridgeAgentApp", () => {
       await bridge.disposeAllSessions();
       connection.outer.close();
       connection.router.close();
+    }
+  });
+  it("keeps the chosen settings when a session moves to another folder", async () => {
+    dir = mkdtempSync(join(tmpdir(), "acprouter-bridge-workdir-settings-"));
+    for (const name of ["a", "b"]) mkdirSync(join(dir, name));
+    const bridge = createBridgeAgentApp({
+      dir,
+      registrySlug: FAKE_SLUG,
+      resolveDistribution: (slug) =>
+        slug === FAKE_SLUG
+          ? { command: process.execPath, args: [FIXTURE_PATH, "--policies"] }
+          : null,
+      resolveSessionDir: async (params) => {
+        const hint = params._meta?.hostWorkdir;
+        return hint === "a" || hint === "b" ? join(dir, hint) : undefined;
+      },
+    });
+    const connection = connectRouter(bridge);
+    try {
+      await connection.router.agent.request(acp.methods.agent.initialize, initialize);
+      const created = await connection.router.agent.request(acp.methods.agent.session.new, {
+        cwd: "/etc",
+        mcpServers: [],
+        _meta: { hostWorkdir: "a" },
+      });
+      await connection.router.agent.request(acp.methods.agent.session.setConfigOption, {
+        sessionId: created.sessionId,
+        configId: "permission_mode",
+        value: "full",
+      });
+      await connection.router.agent.request(acp.methods.agent.session.setMode, {
+        sessionId: created.sessionId,
+        modeId: "full",
+      });
+      // The restarted agent starts from its defaults, as Codex does after a restart.
+      const saved = JSON.parse(readFileSync(join(dir, "a", ".fake-stdio-session.json"), "utf8"));
+      writeFileSync(
+        join(dir, "b", ".fake-stdio-session.json"),
+        JSON.stringify({ ...saved, policy: "default", mode: "default" }),
+      );
+      const moved = await connection.router.agent.request(acp.methods.agent.session.load, {
+        sessionId: created.sessionId,
+        cwd: "/etc",
+        mcpServers: [],
+        _meta: { hostWorkdir: "b" },
+      });
+      expect(moved._meta?.receivedCwd).toBe(join(dir, "b"));
+      expect(moved.configOptions?.[0]?.currentValue).toBe("full");
+      expect(moved.modes?.currentModeId).toBe("full");
+      const events = readChildEvents(join(dir, "b")).map((event) => event.method);
+      expect(events).toContain("session/set_config_option");
+      expect(events).toContain("session/set_mode");
+    } finally {
+      await bridge.disposeAllSessions();
+      connection.outer.close();
+      connection.router.close();
+    }
+  });
+
+  it("lets an opted-in host choose each session's folder and moves a live session when it changes", async () => {
+    dir = mkdtempSync(join(tmpdir(), "acprouter-bridge-workdir-test-"));
+    for (const name of ["a", "b"]) mkdirSync(join(dir, name));
+    const resolved: unknown[] = [];
+    const bridge = createBridgeAgentApp({
+      dir,
+      registrySlug: FAKE_SLUG,
+      resolveDistribution: fakeResolveDistribution,
+      resolveSessionDir: async (params) => {
+        const hint = params._meta?.hostWorkdir;
+        resolved.push(hint);
+        if (hint === undefined) return undefined;
+        if (hint !== "a" && hint !== "b") throw new Error("outside this host's folders");
+        return join(dir, hint);
+      },
+    });
+    const connection = connectRouter(bridge);
+    try {
+      await connection.router.agent.request(acp.methods.agent.initialize, initialize);
+      const created = await connection.router.agent.request(acp.methods.agent.session.new, {
+        cwd: "/etc",
+        mcpServers: [],
+        _meta: { hostWorkdir: "a" },
+      });
+      // The Router's own `cwd` is still never used; the host's choice is.
+      expect(created._meta?.receivedCwd).toBe(join(dir, "a"));
+      const firstSpawn = readChildEvents(join(dir, "a")).filter((e) => e.method === "spawn");
+      expect(firstSpawn).toHaveLength(1);
+
+      // Same folder: the live process is reused, nothing is reloaded.
+      await connection.router.agent.request(acp.methods.agent.session.load, {
+        sessionId: created.sessionId,
+        cwd: "/etc",
+        mcpServers: [],
+        _meta: { hostWorkdir: "a" },
+      });
+      expect(readChildEvents(join(dir, "a")).filter((e) => e.method === "spawn")).toHaveLength(1);
+
+      // A different folder: the old process stops and the session is restored there.
+      copyFileSync(
+        join(dir, "a", ".fake-stdio-session.json"),
+        join(dir, "b", ".fake-stdio-session.json"),
+      );
+      const moved = await connection.router.agent.request(acp.methods.agent.session.load, {
+        sessionId: created.sessionId,
+        cwd: "/etc",
+        mcpServers: [],
+        _meta: { hostWorkdir: "b" },
+      });
+      expect(moved._meta?.receivedCwd).toBe(join(dir, "b"));
+      if (firstSpawn[0]) await expectChildStopped(firstSpawn[0].pid);
+      const load = readChildEvents(join(dir, "b")).find((e) => e.method === "session/load");
+      expect(load?.params).toMatchObject({ cwd: join(dir, "b") });
+
+      // A hint the host rejects fails closed without spawning anything.
+      await expect(
+        connection.router.agent.request(acp.methods.agent.session.new, {
+          cwd: "/",
+          mcpServers: [],
+          _meta: { hostWorkdir: "../../etc" },
+        }),
+      ).rejects.toThrow("rejected the requested working directory");
+      expect(resolved).toEqual(["a", "a", "b", "../../etc"]);
+
+      // No hint: the bridge's own directory, exactly as before.
+      const unhinted = createBridgeAgentApp({
+        dir,
+        registrySlug: FAKE_SLUG,
+        resolveDistribution: fakeResolveDistribution,
+        resolveSessionDir: async () => undefined,
+      });
+      const second = connectRouter(unhinted);
+      try {
+        await second.router.agent.request(acp.methods.agent.initialize, initialize);
+        const plain = await second.router.agent.request(acp.methods.agent.session.new, {
+          cwd: "/etc",
+          mcpServers: [],
+        });
+        expect(plain._meta?.receivedCwd).toBe(dir);
+      } finally {
+        await unhinted.disposeAllSessions();
+        second.outer.close();
+        second.router.close();
+      }
+    } finally {
+      await bridge.disposeAllSessions();
+      connection.outer.close();
+      connection.router.close();
+    }
+  });
+
+  it.skipIf(!supportsChannelFiles())(
+    "keeps a channel's files inside each session's own folder, follows a moved session, and cleans up behind it",
+    async () => {
+      dir = realpathSync(mkdtempSync(join(tmpdir(), "acprouter-bridge-channel-files-test-")));
+      for (const name of ["a", "b"]) mkdirSync(join(dir, name));
+      const bridge = createBridgeAgentApp({
+        dir,
+        registrySlug: FAKE_SLUG,
+        resolveDistribution: fakeResolveDistribution,
+        resolveSessionDir: async (params) => {
+          const hint = params._meta?.hostWorkdir;
+          return hint === "a" || hint === "b" ? join(dir, hint) : undefined;
+        },
+      });
+      // Folders holding a transfer root with anything besides the registry of
+      // session-folder roots (which lives in the connector root).
+      const roots = () =>
+        ["", "a", "b"].filter((name) => {
+          const root = join(dir, name, ".buda-channel-files");
+          return existsSync(root) && readdirSync(root).some((entry) => entry !== "roots.json");
+        });
+      let connection = connectRouter(bridge);
+      const call = <T>(method: string, params: unknown): Promise<T> =>
+        (
+          connection.router.agent.request as unknown as (
+            method: string,
+            params: unknown,
+          ) => Promise<T>
+        ).call(connection.router.agent, method, params);
+      /** The folder the live agent process actually runs in, read from the OS. */
+      const childCwd = (folder: string) => {
+        const spawn = readChildEvents(folder)
+          .filter((event) => event.method === "spawn")
+          .at(-1);
+        return realpathSync(readlinkSync(`/proc/${spawn?.pid}/cwd`));
+      };
+      const begin = async (sessionId: string, turnId: string) => {
+        const bytes = Buffer.from(`attachment for ${turnId}`);
+        const begun = await call<BeginChannelFilesOutput>(CHANNEL_FILE_METHODS.begin, {
+          sessionId,
+          turnId,
+          files: [
+            {
+              fileId: "in",
+              name: "input.txt",
+              mimeType: "text/plain",
+              sizeBytes: bytes.length,
+              sha256: createHash("sha256").update(bytes).digest("hex"),
+            },
+          ],
+        });
+        return { begun, bytes, scope: { sessionId, turnId, transferId: begun.transferId } };
+      };
+      /** Attachment in → the agent's own write into `out` → `[send:]` read back. */
+      const roundTrip = async (sessionId: string, turnId: string, folder: string) => {
+        const cwd = childCwd(folder);
+        const { begun, bytes, scope } = await begin(sessionId, turnId);
+        expect(begun.outputDirectory.startsWith(`${cwd}/.buda-channel-files/`)).toBe(true);
+        expect(begun.files[0]?.path.startsWith(`${cwd}/.buda-channel-files/`)).toBe(true);
+        await call(CHANNEL_FILE_METHODS.write, {
+          ...scope,
+          fileId: "in",
+          offset: 0,
+          data: bytes.toString("base64"),
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+        });
+        await call(CHANNEL_FILE_METHODS.commit, scope);
+        const task = { input: begun.files[0]?.path, outputDirectory: begun.outputDirectory };
+        await connection.router.agent.request(acp.methods.agent.session.prompt, {
+          sessionId,
+          prompt: [{ type: "text", text: `channel-files ${JSON.stringify(task)}` }],
+          _meta: { channelFiles: { turnId, transferId: scope.transferId } },
+        });
+        expect(
+          readChildEvents(folder).filter((event) => event.method.startsWith("channel-files-")),
+        ).toContainEqual(expect.objectContaining({ method: "channel-files-written" }));
+        const sent = await call<ReadChannelFileOutput>(CHANNEL_FILE_METHODS.read, {
+          ...scope,
+          path: "result.txt",
+          offset: 0,
+          length: 1024,
+        });
+        expect(Buffer.from(sent.data, "base64").toString()).toBe(`processed: ${bytes}`);
+        return { begun, scope };
+      };
+      try {
+        await connection.router.agent.request(acp.methods.agent.initialize, initialize);
+        // (a) No folder requested: the bridge's own folder, as before.
+        const { sessionId } = await connection.router.agent.request(acp.methods.agent.session.new, {
+          cwd: "/etc",
+          mcpServers: [],
+        });
+        expect(childCwd(dir)).toBe(dir);
+        const first = await roundTrip(sessionId, "turn-default", dir);
+        await call(CHANNEL_FILE_METHODS.release, first.scope); // kept for a follow-up turn
+        const pending = await begin(sessionId, "turn-default-pending"); // still writable
+        expect(existsSync(pending.begun.outputDirectory)).toBe(true);
+
+        // (c) The session moves to a sub-folder: transfers follow it, and nothing
+        // it was given in the old folder stays behind or stays usable.
+        copyFileSync(
+          join(dir, ".fake-stdio-session.json"),
+          join(dir, "a", ".fake-stdio-session.json"),
+        );
+        await connection.router.agent.request(acp.methods.agent.session.load, {
+          sessionId,
+          cwd: "/etc",
+          mcpServers: [],
+          _meta: { hostWorkdir: "a" },
+        });
+        expect(roots()).toEqual([]);
+        await expect(call(CHANNEL_FILE_METHODS.commit, pending.scope)).rejects.toThrow(
+          "SCOPE_REVOKED",
+        );
+
+        // (b) A session in a sub-folder.
+        expect(childCwd(join(dir, "a"))).toBe(join(dir, "a"));
+        const second = await roundTrip(sessionId, "turn-a", join(dir, "a"));
+        await call(CHANNEL_FILE_METHODS.release, second.scope);
+        expect(roots()).toEqual(["a"]);
+
+        copyFileSync(
+          join(dir, "a", ".fake-stdio-session.json"),
+          join(dir, "b", ".fake-stdio-session.json"),
+        );
+        await connection.router.agent.request(acp.methods.agent.session.load, {
+          sessionId,
+          cwd: "/etc",
+          mcpServers: [],
+          _meta: { hostWorkdir: "b" },
+        });
+        expect(roots()).toEqual([]);
+        const third = await roundTrip(sessionId, "turn-b", join(dir, "b"));
+        const unsent = await begin(sessionId, "turn-b-pending");
+        expect(roots()).toEqual(["b"]);
+
+        // (d) The Router connection drops: its transfers end and leave nothing.
+        connection.outer.close();
+        connection.router.close();
+        await expect.poll(roots, { timeout: 10_000 }).toEqual([]);
+        expect(existsSync(third.begun.outputDirectory)).toBe(false);
+        expect(existsSync(unsent.begun.outputDirectory)).toBe(false);
+
+        // A transfer still open ends the same way...
+        connection = connectRouter(bridge);
+        await connection.router.agent.request(acp.methods.agent.initialize, initialize);
+        await expect(
+          call(CHANNEL_FILE_METHODS.read, {
+            ...third.scope,
+            path: "result.txt",
+            offset: 0,
+            length: 1,
+          }),
+        ).rejects.toThrow("SCOPE_REVOKED");
+        // ...when its agent process dies...
+        const crashed = await begin(sessionId, "turn-b-crash");
+        expect(existsSync(crashed.begun.outputDirectory)).toBe(true);
+        const crashedPid = readChildEvents(join(dir, "b"))
+          .filter((event) => event.method === "spawn")
+          .at(-1)?.pid as number;
+        process.kill(crashedPid, "SIGKILL");
+        await expect.poll(roots, { timeout: 10_000 }).toEqual([]);
+
+        // ...and when the bridge shuts down.
+        await connection.router.agent.request(acp.methods.agent.session.load, {
+          sessionId,
+          cwd: "/etc",
+          mcpServers: [],
+          _meta: { hostWorkdir: "b" },
+        });
+        const last = await begin(sessionId, "turn-b-shutdown");
+        expect(last.begun.outputDirectory.startsWith(`${join(dir, "b")}/`)).toBe(true);
+        await bridge.disposeAllSessions();
+        expect(roots()).toEqual([]);
+        // Nothing retained anywhere: the registry and the connector's own root are gone too.
+        expect(existsSync(join(dir, ".buda-channel-files"))).toBe(false);
+      } finally {
+        await bridge.disposeAllSessions();
+        connection.outer.close();
+        connection.router.close();
+      }
+    },
+  );
+
+  it("ignores a host-workdir hint when the host did not opt in", async () => {
+    dir = mkdtempSync(join(tmpdir(), "acprouter-bridge-workdir-test-"));
+    const bridge = createBridgeAgentApp({
+      dir,
+      registrySlug: FAKE_SLUG,
+      resolveDistribution: fakeResolveDistribution,
+    });
+    const connection = connectRouter(bridge);
+    try {
+      await connection.router.agent.request(acp.methods.agent.initialize, initialize);
+      const created = await connection.router.agent.request(acp.methods.agent.session.new, {
+        cwd: "/etc",
+        mcpServers: [],
+        _meta: { hostWorkdir: "/etc" },
+      });
+      expect(created._meta?.receivedCwd).toBe(dir);
+    } finally {
+      await bridge.disposeAllSessions();
+      connection.outer.close();
+      connection.router.close();
+    }
+  });
+  it("reattaches through session/resume when the agent advertises resume but not load", async () => {
+    dir = mkdtempSync(join(tmpdir(), "acprouter-bridge-resume-test-"));
+    const resolveDistribution = (slug: string) =>
+      slug === FAKE_SLUG
+        ? { command: process.execPath, args: [FIXTURE_PATH, "--resume-only"] }
+        : null;
+    const originalBridge = createBridgeAgentApp({
+      dir,
+      registrySlug: FAKE_SLUG,
+      resolveDistribution,
+    });
+    const original = connectRouter(originalBridge);
+    const bridge = createBridgeAgentApp({ dir, registrySlug: FAKE_SLUG, resolveDistribution });
+    const restored = connectRouter(bridge);
+    try {
+      await original.router.agent.request(acp.methods.agent.initialize, initialize);
+      const session = await original.router.agent.request(acp.methods.agent.session.new, {
+        cwd: dir,
+        mcpServers: [],
+      });
+      await original.router.agent.request(acp.methods.agent.session.prompt, {
+        sessionId: session.sessionId,
+        prompt: [{ type: "text", text: "first turn" }],
+      });
+      await originalBridge.disposeAllSessions();
+      await restored.router.agent.request(acp.methods.agent.initialize, initialize);
+      await restored.router.agent.request(acp.methods.agent.session.load, {
+        sessionId: session.sessionId,
+        cwd: dir,
+        mcpServers: [],
+      });
+      await restored.router.agent.request(acp.methods.agent.session.prompt, {
+        sessionId: session.sessionId,
+        prompt: [{ type: "text", text: "second turn" }],
+      });
+      // The same conversation continued: its turn count carried over.
+      expect(JSON.parse(readFileSync(join(dir, ".fake-stdio-session.json"), "utf8")).turns).toBe(2);
+      const childEvents = readChildEvents(dir);
+      expect(childEvents.filter((event) => event.method === "session/resume")).toHaveLength(1);
+      expect(childEvents.some((event) => event.method === "session/load")).toBe(false);
+      expect(childEvents.filter((event) => event.method === "session/new")).toHaveLength(1);
+    } finally {
+      await originalBridge.disposeAllSessions();
+      await bridge.disposeAllSessions();
+      original.outer.close();
+      original.router.close();
+      restored.outer.close();
+      restored.router.close();
+    }
+  });
+
+  it("Stop ends the shell commands the stopped turn started, and keeps an earlier turn's", async () => {
+    dir = mkdtempSync(join(tmpdir(), "acprouter-bridge-strict-stop-"));
+    const bridge = createBridgeAgentApp({
+      dir,
+      registrySlug: FAKE_SLUG,
+      resolveDistribution: fakeResolveDistribution,
+    });
+    const { router, outer } = connectRouter(bridge);
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const shells = () =>
+      readChildEvents(dir)
+        .filter((event) => event.method === "tool-shell")
+        .map((event) => (event.params as { shellPid: number }).shellPid);
+    try {
+      await router.agent.request(acp.methods.agent.initialize, initialize);
+      const { sessionId } = await router.agent.request(acp.methods.agent.session.new, {
+        cwd: "/ignored",
+        mcpServers: [],
+      });
+      // Turn 1 leaves a background command running and ends normally.
+      await router.agent.request(acp.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "background-shell" }],
+      });
+      // Turn 2 starts another command, then the user presses Stop.
+      const stopped = router.agent.request(acp.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "background-shell-then-wait" }],
+      });
+      await expect.poll(() => shells().length).toBe(2);
+      const [earlier, stoppedTurn] = shells() as [number, number];
+      expect(alive(earlier)).toBe(true);
+      expect(alive(stoppedTurn)).toBe(true);
+
+      await router.agent.notify(acp.methods.agent.session.cancel, { sessionId });
+      expect((await stopped).stopReason).toBe("cancelled");
+
+      await expect.poll(() => alive(stoppedTurn), { timeout: 8_000 }).toBe(false);
+      expect(alive(earlier)).toBe(true);
+    } finally {
+      for (const pid of shells()) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+      await bridge.disposeAllSessions();
+      outer.close();
+      router.close();
     }
   });
 });

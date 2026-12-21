@@ -1,5 +1,11 @@
 import { resolveAcprouterHome } from "../config";
-import { DEFAULT_STOP_TIMEOUT_MS, startDetached, stopDaemon } from "../daemon/local-daemon";
+import {
+  DEFAULT_STOP_TIMEOUT_MS,
+  resolveLocalDaemonState,
+  startDetached,
+  stopDaemon,
+} from "../daemon/local-daemon";
+import { readPersistentServiceStatus, restartPersistentService } from "../daemon/service-manager";
 import { printError, printResult } from "../output";
 
 export interface RestartOptions {
@@ -13,6 +19,23 @@ export interface RestartOptions {
 export async function runRestart(options: RestartOptions): Promise<void> {
   const home = resolveAcprouterHome(options.home);
   try {
+    const service = readPersistentServiceStatus();
+    if (service.installed) {
+      if (service.running !== true && resolveLocalDaemonState(home).running) {
+        await stopDaemon({ home, timeoutMs: DEFAULT_STOP_TIMEOUT_MS, force: options.force });
+      }
+      const restarted = restartPersistentService();
+      printResult(
+        {
+          action: restarted.action,
+          manager: restarted.manager,
+          definitionPath: restarted.definitionPath,
+        },
+        options,
+        (r) => [`Restarted ACP Router service (${r.manager}).`],
+      );
+      return;
+    }
     const timeoutMs = options.timeout
       ? Math.ceil(Number(options.timeout) * 1000)
       : DEFAULT_STOP_TIMEOUT_MS;

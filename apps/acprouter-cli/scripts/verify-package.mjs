@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   accessSync,
   constants,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -125,6 +126,47 @@ void [createBridgeAgentApp(deps), startBridgeConnection, config, handle, proxyCo
     ).action,
     "not_running",
   );
+  // Exercise the installed bin shim, including the project-local pnpm path.
+  const project = path.join(scratch, "pnpm-project");
+  mkdirSync(project);
+  writeFileSync(path.join(project, "package.json"), '{"private":true}\n');
+  run("pnpm", ["add", "--ignore-scripts", path.join(scratch, tarball)], { cwd: project });
+  const executable = path.join(project, "node_modules/.bin/acprouter");
+  const bin = (...args) => run(executable, args, { cwd: project });
+  assert.equal(bin("--version").trim(), installed.version);
+  assert.match(
+    run("pnpm", ["exec", "acprouter", "connect", "--help"], { cwd: project }),
+    /--token/,
+  );
+  assert.match(bin("update", "--help"), /--check/);
+  assert.match(bin("agents", "list", "--help"), /--json/);
+  assert.match(bin("logs", "--help"), /--follow/);
+  const home = path.join(project, "bridge-home");
+  assert.equal(JSON.parse(bin("status", "--home", home, "--json")).status, "stopped");
+  assert.equal(JSON.parse(bin("stop", "--home", home, "--json")).action, "not_running");
+
+  // A live PID with a saved enrollment lets the packed commands run without
+  // touching the host bridge. Never issue stop/restart against this fixture.
+  mkdirSync(home);
+  const fixture = (name, data) => writeFileSync(path.join(home, name), JSON.stringify(data));
+  fixture("config.json", {
+    server: "https://router.example",
+    machineId: "private-id",
+    dir: project,
+  });
+  fixture("bridge.pid", { pid: process.pid, startedAt: new Date().toISOString() });
+  fixture("bridge.heartbeat.json", {
+    pid: process.pid,
+    updatedAt: new Date().toISOString(),
+    connected: true,
+    version: installed.version,
+  });
+  const inspect = (command, ...args) => JSON.parse(bin(command, "--json", "--home", home, ...args));
+  assert.equal(inspect("start").action, "already_running");
+  assert.equal(inspect("wait", "--timeout", "1").connected, true);
+  assert.equal(inspect("status").bridgeVersion, installed.version);
+  assert.equal(inspect("doctor").ok, true);
+
   const cli = path.join(installedRoot, "bin/acprouter.mjs");
   assert.match(run(process.execPath, [cli, "--help"]), /Usage:/);
   assert.equal(run(process.execPath, [cli, "--version"]).trim(), installed.version);
@@ -139,7 +181,7 @@ void [createBridgeAgentApp(deps), startBridgeConnection, config, handle, proxyCo
     "proxy-ok",
   );
   console.log(
-    "PASS: installed tarball exports, TypeScript declarations, npx commands and executable Codex proxy",
+    "PASS: installed tarball exports, TypeScript declarations, npx, pnpm exec acprouter and executable Codex proxy",
   );
 } finally {
   rmSync(scratch, { recursive: true, force: true });
