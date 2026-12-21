@@ -3,7 +3,7 @@ import {
   AgentSessionStreamEventVOSchema,
 } from "@acprouter/contract";
 import { ORPCError } from "@orpc/server";
-import { and, asc, count, desc, eq, gt, lt, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, lte, sql } from "drizzle-orm";
 import { generateNanoID } from "openlib/nanoid";
 import type { Database } from "../../../db";
 import { acprouterAgentSessionEvents } from "../schema/agent-session-events";
@@ -280,72 +280,188 @@ export const MAX_EVENTS_PER_SESSION = 5000;
 export interface RetentionSweepResult {
   deletedByAge: number;
   deletedByCap: number;
+  /** True when this pass stopped at its row budget: call again to keep draining. */
+  hasMore: boolean;
+}
+
+export interface RetentionSweepOptions {
+  /** Rows deleted per statement. Small enough that no single statement holds locks for long. */
+  batchSize?: number;
+  /** Total rows one call may delete before returning `hasMore`. */
+  maxRows?: number;
+  /** Sessions examined for the per-session cap in one call. */
+  maxCapSessions?: number;
+}
+
+const DEFAULT_SWEEP_BATCH = 2_000;
+const DEFAULT_SWEEP_MAX_ROWS = 20_000;
+const DEFAULT_SWEEP_CAP_SESSIONS = 64;
+
+type ExecuteResult = { rows?: unknown[] } | unknown[];
+const rowsOf = <T>(result: ExecuteResult): T[] =>
+  (Array.isArray(result) ? result : (result.rows ?? [])) as T[];
+
+/**
+ * The retention sweep spec §7/§9 point 7 requires. Bounded and index-driven so
+ * it costs the same on a 10-row table and a 10-million-row one:
+ *
+ * - Age: deletes the oldest rows past the window in `batchSize` chunks via the
+ *   `created_at` index, folding each chunk's per-session high-water mark into
+ *   `retained_from_seq` in the same statement (never a whole-table GROUP BY).
+ * - Cap: candidates come from `acprouter_agent_sessions` — `event_head_seq -
+ *   retained_from_seq + 1` is an upper bound on a session's row count, kept
+ *   current by `appendSessionEvent` — then each is trimmed through the
+ *   `(session_id, seq)` unique index.
+ *
+ * Stops after `maxRows` and reports `hasMore`; callers on a schedule just run
+ * it again next time. See `maybeSweepAgentSessionEvents` for who calls it.
+ */
+export async function sweepAgentSessionEvents(
+  db: Database,
+  options: RetentionSweepOptions = {},
+): Promise<RetentionSweepResult> {
+  const batchSize = options.batchSize ?? DEFAULT_SWEEP_BATCH;
+  const maxRows = options.maxRows ?? DEFAULT_SWEEP_MAX_ROWS;
+  const cutoff = new Date(Date.now() - RETENTION_WINDOW_MS);
+  let budget = maxRows;
+  let deletedByAge = 0;
+  let deletedByCap = 0;
+
+  while (budget > 0) {
+    const limit = Math.min(batchSize, budget);
+    // Raw SQL bypasses the timestamp column encoder; postgres.js needs its serialized value.
+    const [row] = rowsOf<{ deleted: number | string }>(
+      await db.execute(sql`
+        with doomed as (
+          select id from acprouter_agent_session_events
+          where created_at < ${cutoff.toISOString()}
+          order by created_at
+          limit ${limit}
+        ), removed as (
+          delete from acprouter_agent_session_events e using doomed
+          where e.id = doomed.id
+          returning e.session_id, e.seq
+        ), marks as (
+          update acprouter_agent_sessions s
+          set retained_from_seq = greatest(s.retained_from_seq, d.seq + 1),
+              event_head_seq = greatest(s.event_head_seq, d.seq)
+          from (select session_id, max(seq) as seq from removed group by session_id) d
+          where s.id = d.session_id
+          returning 1
+        )
+        select count(*)::int as deleted from removed`),
+    );
+    const deleted = Number(row?.deleted ?? 0);
+    deletedByAge += deleted;
+    budget -= deleted;
+    if (deleted < limit) break;
+  }
+
+  const overflowing = budget
+    ? await db
+        .select({ id: acprouterAgentSessions.id, head: acprouterAgentSessions.eventHeadSeq })
+        .from(acprouterAgentSessions)
+        .where(
+          gt(
+            sql`${acprouterAgentSessions.eventHeadSeq} - ${acprouterAgentSessions.retainedFromSeq} + 1`,
+            MAX_EVENTS_PER_SESSION,
+          ),
+        )
+        .limit(options.maxCapSessions ?? DEFAULT_SWEEP_CAP_SESSIONS)
+    : [];
+  let capPending = false;
+  for (const session of overflowing) {
+    // Keep the newest MAX_EVENTS_PER_SESSION sequence numbers.
+    const minKeptSeq = session.head - MAX_EVENTS_PER_SESSION + 1;
+    let sessionDone = false;
+    while (budget > 0) {
+      const limit = Math.min(batchSize, budget);
+      const [row] = rowsOf<{ deleted: number | string }>(
+        await db.execute(sql`
+          with doomed as (
+            select id from acprouter_agent_session_events
+            where session_id = ${session.id} and seq < ${minKeptSeq}
+            order by seq
+            limit ${limit}
+          ), removed as (
+            delete from acprouter_agent_session_events e using doomed
+            where e.id = doomed.id
+            returning 1
+          )
+          select count(*)::int as deleted from removed`),
+      );
+      const deleted = Number(row?.deleted ?? 0);
+      deletedByCap += deleted;
+      budget -= deleted;
+      if (deleted < limit) {
+        sessionDone = true;
+        break;
+      }
+    }
+    if (!sessionDone) {
+      capPending = true;
+      break;
+    }
+    // Only once every older row is gone, so readers never see a retained
+    // boundary that rows below it still contradict.
+    await db
+      .update(acprouterAgentSessions)
+      .set({
+        retainedFromSeq: sql`greatest(${acprouterAgentSessions.retainedFromSeq}, ${minKeptSeq})`,
+      })
+      .where(eq(acprouterAgentSessions.id, session.id));
+  }
+
+  return { deletedByAge, deletedByCap, hasMore: budget <= 0 || capPending };
+}
+
+/** How often a process may sweep opportunistically from `startAgentSession`. */
+export const OPPORTUNISTIC_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
+
+interface SweepState {
+  onSessionStart: boolean;
+  lastStartedAt: number;
+  inFlight: boolean;
+}
+
+// On `globalThis` so the host's startup code and its route bundles share one
+// switch even when Next.js evaluates this module more than once.
+type GlobalWithSweepState = typeof globalThis & { __acprouterSessionEventSweep?: SweepState };
+
+function sweepState(): SweepState {
+  const g = globalThis as GlobalWithSweepState;
+  g.__acprouterSessionEventSweep ??= { onSessionStart: true, lastStartedAt: 0, inFlight: false };
+  return g.__acprouterSessionEventSweep;
 }
 
 /**
- * The retention sweep spec §7/§9 point 7 requires shipping in the SAME pass
- * that starts writing to this table, not after. Invoked opportunistically
- * from `startAgentSession` (see that function's doc comment for why a
- * dedicated background scheduler/cron job was considered and rejected) —
- * "every new session" is frequent enough to bound growth in practice for a
- * self-hosted, single-operator tool, and cheap enough (`createdAt` and the
- * `(sessionId, seq)` unique index are both already indexed columns) not to
- * matter when it's a no-op, which is the common case.
+ * Hosts that run `sweepAgentSessionEvents` from their own scheduler (Buda's
+ * scheduler tick) turn the session-start sweep off so a burst of new sessions
+ * never queues sweeps against the main database. Hosts without a scheduler
+ * (ACP Router Cloud, the self-hosted OSS Router) keep the default.
  */
-export async function sweepAgentSessionEvents(db: Database): Promise<RetentionSweepResult> {
-  const cutoff = new Date(Date.now() - RETENTION_WINDOW_MS);
-  // Aggregate counts stay in SQL; deleted JSONB payloads never enter memory.
-  const [ageCount] = await db
-    .select({ total: count() })
-    .from(acprouterAgentSessionEvents)
-    .where(lt(acprouterAgentSessionEvents.createdAt, cutoff));
-  // Raw SQL bypasses the timestamp column encoder; postgres.js needs its serialized value.
-  await db.execute(
-    sql`update acprouter_agent_sessions s set retained_from_seq=greatest(s.retained_from_seq,d.seq+1), event_head_seq=greatest(s.event_head_seq,d.seq) from (select session_id,max(seq) as seq from acprouter_agent_session_events where created_at < ${cutoff.toISOString()} group by session_id) d where s.id=d.session_id`,
-  );
-  await db
-    .delete(acprouterAgentSessionEvents)
-    .where(lt(acprouterAgentSessionEvents.createdAt, cutoff));
+export function setSessionEventSweepOnSessionStart(enabled: boolean): void {
+  sweepState().onSessionStart = enabled;
+}
 
-  const overflowing = await db
-    .select({ sessionId: acprouterAgentSessionEvents.sessionId, total: count() })
-    .from(acprouterAgentSessionEvents)
-    .groupBy(acprouterAgentSessionEvents.sessionId)
-    .having(gt(count(), MAX_EVENTS_PER_SESSION))
-    .limit(256);
-
-  let deletedByCap = 0;
-  for (const { sessionId } of overflowing) {
-    const kept = await db
-      .select({ seq: acprouterAgentSessionEvents.seq })
-      .from(acprouterAgentSessionEvents)
-      .where(eq(acprouterAgentSessionEvents.sessionId, sessionId))
-      .orderBy(desc(acprouterAgentSessionEvents.seq))
-      .limit(MAX_EVENTS_PER_SESSION);
-    const minKeptSeq = Math.min(...kept.map((row) => row.seq));
-    await db
-      .update(acprouterAgentSessions)
-      .set({ retainedFromSeq: minKeptSeq })
-      .where(eq(acprouterAgentSessions.id, sessionId));
-    const [removed] = await db
-      .select({ total: count() })
-      .from(acprouterAgentSessionEvents)
-      .where(
-        and(
-          eq(acprouterAgentSessionEvents.sessionId, sessionId),
-          lt(acprouterAgentSessionEvents.seq, minKeptSeq),
-        ),
-      );
-    await db
-      .delete(acprouterAgentSessionEvents)
-      .where(
-        and(
-          eq(acprouterAgentSessionEvents.sessionId, sessionId),
-          lt(acprouterAgentSessionEvents.seq, minKeptSeq),
-        ),
-      );
-    deletedByCap += removed?.total ?? 0;
-  }
-
-  return { deletedByAge: ageCount?.total ?? 0, deletedByCap };
+/**
+ * Called fire-and-forget from `startAgentSession`: at most one sweep in
+ * flight per process and at most one start per
+ * `OPPORTUNISTIC_SWEEP_INTERVAL_MS`, each one bounded by the sweep's row
+ * budget. Returns whether a sweep was started.
+ */
+export function maybeSweepAgentSessionEvents(db: Database, now = Date.now()): boolean {
+  const state = sweepState();
+  if (!state.onSessionStart || state.inFlight) return false;
+  if (now - state.lastStartedAt < OPPORTUNISTIC_SWEEP_INTERVAL_MS) return false;
+  state.inFlight = true;
+  state.lastStartedAt = now;
+  void sweepAgentSessionEvents(db)
+    .catch((error: unknown) => {
+      console.error(`[acprouter] retention sweep failed: ${String(error)}`);
+    })
+    .finally(() => {
+      state.inFlight = false;
+    });
+  return true;
 }

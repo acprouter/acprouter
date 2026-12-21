@@ -309,7 +309,12 @@ async function trackMachineBridgeConnection(
     .catch(() => undefined)
     .finally(() => {
       stopKeepalive();
+      // A machine that redials before its old socket is noticed dead has a
+      // newer bridge registered by now. That bridge owns the machine's state:
+      // the stale socket closing must not mark a live machine offline.
+      const superseded = getMachineBridge(machineId)?.connection !== connection;
       unregisterMachineBridge(machineId, connection);
+      if (superseded) return;
       // Best-effort: the socket is already gone, there is no one to report a
       // DB failure to. A future poll (task #8's heartbeat, if one is added)
       // is the backstop if this particular update is ever lost.

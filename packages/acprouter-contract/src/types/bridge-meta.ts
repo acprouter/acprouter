@@ -81,3 +81,27 @@ export function parseBridgeSessionMeta(meta: unknown): BridgeSessionMeta | null 
   const result = BridgeSessionMetaSchema.safeParse(meta);
   return result.success ? result.data : null;
 }
+
+/**
+ * `_meta` key a consumer may set on `session/new` / `session/load` to ask the
+ * HOST for a working directory, e.g. a Buda Connector placing a session in one
+ * Agent's folder. The Router never interprets the value: it forwards it
+ * verbatim, and only to a bridged machine. A bridge that was not configured
+ * with its own resolver ignores it and keeps its locally chosen directory, so
+ * the Router still cannot move a session's cwd on a plain `acprouter` CLI.
+ */
+export const HOST_WORKDIR_META_KEY = "hostWorkdir";
+
+/** Upper bound (serialized JSON length) so an opaque pass-through cannot carry bulk data. */
+export const HOST_WORKDIR_META_MAX_LENGTH = 8 * 1024;
+
+/** The forwardable host-workdir value from a consumer's request `_meta`, or `undefined`. */
+export function readHostWorkdirMeta(meta: unknown): unknown {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return undefined;
+  const value = (meta as Record<string, unknown>)[HOST_WORKDIR_META_KEY];
+  if (value === undefined || value === null) return undefined;
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined || serialized.length > HOST_WORKDIR_META_MAX_LENGTH)
+    return undefined;
+  return value;
+}

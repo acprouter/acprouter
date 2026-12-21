@@ -236,7 +236,7 @@ export async function mintEnrollmentToken(
     machineId: id,
     enrollmentId: id,
     token: rawToken,
-    command: `npx @acprouter/cli connect --server ${serverOrigin} --token ${rawToken}`,
+    command: `npx @acprouter/cli@latest connect --server ${serverOrigin} --token ${rawToken}`,
     expiresAt: expiresAt.toISOString(),
   };
 }
@@ -302,7 +302,7 @@ export async function mintGrantEnrollmentToken(
     machineId: id,
     enrollmentId: id,
     token: rawToken,
-    command: `npx @acprouter/cli connect --server ${serverOrigin} --token ${rawToken}`,
+    command: `npx @acprouter/cli@latest connect --server ${serverOrigin} --token ${rawToken}`,
     expiresAt: expiresAt.toISOString(),
   };
 }

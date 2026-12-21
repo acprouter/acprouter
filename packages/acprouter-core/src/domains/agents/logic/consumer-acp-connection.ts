@@ -48,6 +48,7 @@ import {
   ChannelFilesPromptBindingSchema,
   ChannelFilesScopeSchema,
   ReadChannelFileInputSchema,
+  readHostWorkdirMeta,
   WriteChannelFileInputSchema,
 } from "@acprouter/contract";
 import * as acp from "@agentclientprotocol/sdk";
@@ -306,10 +307,11 @@ export function createConsumerAcpAgentApp(
         },
       };
     })
-    .onRequest(acp.methods.agent.session.new, () =>
+    .onRequest(acp.methods.agent.session.new, (ctx) =>
       withIdentity(async (db, identity) => {
         const response = await startAgentSession(db, identity.agentId, {
           consumerId: identity.keyId,
+          hostWorkdir: readHostWorkdirMeta(ctx.params._meta),
         });
         return {
           sessionId: response.sessionId,
@@ -335,6 +337,7 @@ export function createConsumerAcpAgentApp(
           {
             agentId: identity.agentId,
             sessionId: ctx.params.sessionId,
+            hostWorkdir: readHostWorkdirMeta(ctx.params._meta),
           },
           async () => {
             if (skipReplay) return;

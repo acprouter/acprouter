@@ -8,11 +8,13 @@ import {
   acprouterAgents,
   acprouterEnrollmentTokens,
   acprouterMachines,
+  acprouterRouterEnrollmentGrants,
   acprouterUsageRecords,
 } from "../../../db/schema";
 import {
   listMachines,
   mintEnrollmentToken,
+  mintGrantEnrollmentToken,
   RedeemEnrollmentTokenError,
   redeemEnrollmentToken,
 } from "./machines-logic";
@@ -45,15 +47,34 @@ describe("machines-logic", () => {
     await db.delete(acprouterAgents);
     await db.delete(acprouterMachines);
     await db.delete(acprouterEnrollmentTokens);
+    await db.delete(acprouterRouterEnrollmentGrants);
   });
 
   it("mints a token with a command embedding the server origin and the token", async () => {
     const result = await mintEnrollmentToken(db, {}, "http://example.test");
     expect(result.token).toMatch(/^acp_[0-9a-f]{48}$/);
     expect(result.command).toBe(
-      `npx @acprouter/cli connect --server http://example.test --token ${result.token}`,
+      `npx @acprouter/cli@latest connect --server http://example.test --token ${result.token}`,
     );
     expect(result.machineId).toMatch(/^ent_/);
+  });
+
+  it("uses the latest CLI for grant-scoped computer enrollment", async () => {
+    await db.insert(acprouterRouterEnrollmentGrants).values({
+      id: "grant_cloud",
+      issuer: "https://router.example",
+      clientId: "buda-cloud-enrollment",
+      acprouterUserId: "user_cloud",
+      acprouterSpaceId: "space_cloud",
+    });
+    const result = await mintGrantEnrollmentToken(
+      db,
+      { ownerId: "space_cloud", grantId: "grant_cloud" },
+      "https://router.example",
+    );
+    expect(result.command).toBe(
+      `npx @acprouter/cli@latest connect --server https://router.example --token ${result.token}`,
+    );
   });
 
   it("stores the mint dialog's intendedAgentSlug on the token row, not just discarding it", async () => {

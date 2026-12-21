@@ -41,8 +41,11 @@ export {
   BridgeInitializeMetaSchema,
   type BridgeSessionMeta,
   BridgeSessionMetaSchema,
+  HOST_WORKDIR_META_KEY,
+  HOST_WORKDIR_META_MAX_LENGTH,
   parseBridgeInitializeMeta,
   parseBridgeSessionMeta,
+  readHostWorkdirMeta,
 } from "./types/bridge-meta";
 export * from "./types/channel-files";
 export {
@@ -56,8 +59,12 @@ export {
   AttachGrantConsumerKeyOutputSchema,
   type ConsumerApiKeyVO,
   ConsumerApiKeyVOSchema,
+  type GrantRouterAgentVO,
+  GrantRouterAgentVOSchema,
   type ListConsumerApiKeysInput,
   ListConsumerApiKeysInputSchema,
+  type ListGrantRouterAgentsOutput,
+  ListGrantRouterAgentsOutputSchema,
   type MintConsumerApiKeyInput,
   MintConsumerApiKeyInputSchema,
   type MintConsumerApiKeyOutput,

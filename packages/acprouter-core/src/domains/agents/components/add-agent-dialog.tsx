@@ -10,6 +10,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "kui/dialog";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "kui/tabs";
 import { useEffect, useRef, useState } from "react";
 import { useAcprouterOrpc } from "../client";
 import {
@@ -72,14 +73,20 @@ interface AddAgentDialogProps {
  * started) until `sessions.start` genuinely resolves — never on a redeemed
  * machine row alone (Final Review Clarifications).
  */
-export function AddAgentDialog({
+export function AddAgentDialog(props: AddAgentDialogProps) {
+  // Keep setup confirmation local to a single opening of this agent.
+  return props.open ? <AddAgentAttempt key={props.entry.id} {...props} /> : null;
+}
+
+function AddAgentAttempt({
   entry,
-  open,
   onOpenChange,
   onConnected,
   onCleanupDispatch,
 }: AddAgentDialogProps) {
   const orpc = useAcprouterOrpc();
+  const [needsSetup, setNeedsSetup] = useState(entry.id === "antigravity");
+  const titleRef = useRef<HTMLHeadingElement>(null);
   const [state, setState] = useState<EnrollmentFlowState>({
     phase: { phase: "minting" },
     generation: 0,
@@ -128,11 +135,9 @@ export function AddAgentDialog({
   // creates its own flow as before.
   const pendingDisposalRef = useRef<{ key: string; run: () => void; token: object } | null>(null);
 
-  // The flow is only ever (re)created when the dialog opens or the entry
-  // changes — `onConnectedRef` above is what lets `onConnected` change
-  // freely without restarting enrollment.
+  // Wait until setup is complete before starting the token expiry window.
   useEffect(() => {
-    if (!open) return;
+    if (needsSetup) return;
     const key = entry.id;
 
     if (pendingDisposalRef.current?.key === key) {
@@ -238,7 +243,7 @@ export function AddAgentDialog({
       };
       queueMicrotask(() => pendingDisposalRef.current?.run());
     };
-  }, [open, entry.id, orpc]);
+  }, [needsSetup, entry.id, orpc]);
 
   const copyCommand = async (command: string) => {
     await navigator.clipboard.writeText(command);
@@ -268,8 +273,9 @@ export function AddAgentDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open onOpenChange={onOpenChange}>
       <DialogContent
+        className={needsSetup ? "max-h-[90vh] overflow-y-auto" : undefined}
         onCloseAutoFocus={(event) => {
           // A successful handoff suppresses the dialog's own closing
           // autofocus — focus is about to move to the newly-mounted session
@@ -284,18 +290,24 @@ export function AddAgentDialog({
         }}
       >
         <DialogHeader>
-          <DialogTitle>Add {entry.name}</DialogTitle>
+          <DialogTitle ref={titleRef} tabIndex={-1} className="focus:outline-none">
+            Add {entry.name}
+          </DialogTitle>
           <DialogDescription>
-            Run this on the machine where {entry.name} is installed.
+            {needsSetup
+              ? "First, set up Antigravity on the machine you want to connect."
+              : `Run this on the machine where ${entry.name} is installed.`}
           </DialogDescription>
         </DialogHeader>
+
+        {needsSetup && <AntigravitySetup />}
 
         {/* Single live region for every phase's status text, so a screen
             reader announces each stage transition (machine online, agent
             registering, session starting, etc.) as it happens, not only the
             dialog's static title/description. */}
         <div role="status" aria-live="polite" className="contents">
-          {phase.phase === "minting" && (
+          {!needsSetup && phase.phase === "minting" && (
             <p className="text-sm text-muted-foreground">Creating a one-time enrollment token…</p>
           )}
 
@@ -414,10 +426,92 @@ export function AddAgentDialog({
             </Button>
           )}
           <Button variant="outline" onClick={() => onOpenChange(false)}>
-            {phase.phase === "handed-off" ? "Done" : "Close"}
+            {needsSetup ? "Cancel" : phase.phase === "handed-off" ? "Done" : "Close"}
           </Button>
+          {needsSetup && (
+            <Button
+              onClick={() => {
+                titleRef.current?.focus();
+                setNeedsSetup(false);
+              }}
+            >
+              Get connection command
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function AntigravitySetup() {
+  return (
+    <ol className="ml-4 min-w-0 space-y-3 text-sm" style={{ listStyleType: "decimal" }}>
+      <li>
+        Install the Antigravity CLI.
+        <Tabs defaultValue="unix" className="mt-2">
+          <TabsList aria-label="Target operating system" className="w-full">
+            <TabsTrigger value="unix" className="flex-1">
+              macOS / Linux
+            </TabsTrigger>
+            <TabsTrigger value="windows" className="flex-1">
+              Windows
+            </TabsTrigger>
+          </TabsList>
+          <TabsContent value="unix">
+            <InstallCommand
+              shell="a terminal"
+              command="curl -fsSL https://antigravity.google/cli/install.sh | bash"
+            />
+          </TabsContent>
+          <TabsContent value="windows">
+            <InstallCommand
+              shell="PowerShell"
+              command="irm https://antigravity.google/cli/install.ps1 | iex"
+            />
+          </TabsContent>
+        </Tabs>
+      </li>
+      <li>
+        Reopen your terminal and run{" "}
+        <code className="whitespace-nowrap rounded bg-muted px-1 py-0.5">agy --version</code>. Check
+        that the version is 1.5.1 or later.
+      </li>
+      <li>
+        Run <code className="rounded bg-muted px-1 py-0.5">agy</code> and choose{" "}
+        <strong className="font-medium">Continue with Google</strong>. Finish signing in and
+        authorize Antigravity in your browser, then return here.
+      </li>
+    </ol>
+  );
+}
+
+function InstallCommand({ shell, command }: { shell: string; command: string }) {
+  const [result, setResult] = useState<"copied" | "failed">();
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(command);
+      setResult("copied");
+    } catch {
+      setResult("failed");
+    }
+  };
+
+  return (
+    <div className="space-y-2">
+      <p className="text-muted-foreground">Run this command in {shell}.</p>
+      <pre className="whitespace-pre-wrap rounded-md bg-muted px-2 py-3 text-xs [overflow-wrap:anywhere]">
+        <code style={{ userSelect: "all" }}>{command}</code>
+      </pre>
+      <Button size="sm" variant="secondary" className="w-full" onClick={copy} aria-live="polite">
+        {result === "copied" ? "Copied" : "Copy install command"}
+      </Button>
+      {result === "failed" && (
+        <p role="status" className="text-muted-foreground">
+          Select the command and copy it manually.
+        </p>
+      )}
+    </div>
   );
 }
