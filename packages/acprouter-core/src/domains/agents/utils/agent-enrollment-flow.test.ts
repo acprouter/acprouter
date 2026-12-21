@@ -15,7 +15,7 @@ const MINT: MintEnrollmentTokenOutput = {
   machineId: "machine-1",
   enrollmentId: "machine-1",
   token: "raw-token",
-  command: "npx @acprouter/cli connect --token raw-token",
+  command: "npx @acprouter/cli@latest connect --token raw-token",
   expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
 };
 

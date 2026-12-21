@@ -14,8 +14,14 @@ import {
 } from "kui/dialog";
 import { type RefObject, useRef, useState } from "react";
 import { useAcprouterOrpc } from "../client";
+import {
+  type BridgeRecoveryState,
+  formatBridgeLastSeen,
+  getBridgeRecoveryState,
+} from "../utils/bridge-recovery";
 import { AgentSessionSheet } from "./agent-session-sheet";
 import { AgentStatusIndicator } from "./agent-status-indicator";
+import { BridgeRecoveryDialog } from "./bridge-recovery-dialog";
 import { ConsumerConnectionDialog } from "./consumer-connection-dialog";
 
 interface RegisteredAgentsListProps {
@@ -34,8 +40,6 @@ interface RegisteredAgentsListProps {
 export function RegisteredAgentsList({ agents, machines, onRemoved }: RegisteredAgentsListProps) {
   if (!agents || agents.length === 0) return null;
 
-  const machineLabelById = new Map((machines ?? []).map((m) => [m.id, m.label]));
-
   return (
     <div className="flex flex-col gap-2">
       <h2 className="text-sm font-medium text-muted-foreground">Your agents</h2>
@@ -44,7 +48,11 @@ export function RegisteredAgentsList({ agents, machines, onRemoved }: Registered
           <AgentCard
             key={agent.id}
             agent={agent}
-            machineLabel={agent.machineId ? (machineLabelById.get(agent.machineId) ?? null) : null}
+            machine={
+              agent.machineId
+                ? ((machines ?? []).find((m) => m.id === agent.machineId) ?? null)
+                : null
+            }
             onRemoved={onRemoved}
           />
         ))}
@@ -55,15 +63,16 @@ export function RegisteredAgentsList({ agents, machines, onRemoved }: Registered
 
 function AgentCard({
   agent,
-  machineLabel,
+  machine,
   onRemoved,
 }: {
   agent: AgentVO;
-  machineLabel: string | null;
+  machine: MachineVO | null;
   onRemoved: () => void;
 }) {
   const [sessionOpen, setSessionOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [removeOpen, setRemoveOpen] = useState(false);
   const removeButtonRef = useRef<HTMLButtonElement>(null);
   // A `remote-acp` (Buda) session goes through the SAME `sessions.*` oRPC
@@ -78,6 +87,13 @@ function AgentCard({
   // `{ ok: false }`, so this mirrors that exact gate rather than a broader
   // "not connected" one.
   const canRemove = agent.status === "disconnected";
+  const recoveryState: BridgeRecoveryState | null = getBridgeRecoveryState({
+    agentKind: agent.kind,
+    agentStatus: agent.status,
+    machineStatus: machine?.status,
+    lastSeenAt: machine?.lastSeenAt,
+  });
+  const lastSeenLabel = formatBridgeLastSeen(machine?.lastSeenAt);
 
   return (
     <Card>
@@ -87,10 +103,14 @@ function AgentCard({
           <Badge variant="secondary">{agent.kind === "bridged" ? "Local" : "Remote"}</Badge>
           {agent.detectedVersion && <Badge variant="outline">v{agent.detectedVersion}</Badge>}
         </div>
-        {machineLabel && <CardDescription>on {machineLabel}</CardDescription>}
+        {machine && <CardDescription>on {machine.label}</CardDescription>}
       </CardHeader>
       <CardContent className="flex flex-col gap-2">
-        <AgentStatusIndicator status={agent.status} statusDetail={agent.statusDetail} />
+        <AgentStatusIndicator
+          status={agent.status}
+          statusDetail={agent.statusDetail}
+          recoveryState={recoveryState}
+        />
         {/* Always shown, never hidden — the user must never be unsure what
             a remote agent can reach. `remote-acp` (Buda) legitimately has no
             `cwd` and reads as "not applicable" rather than a missing value. */}
@@ -100,6 +120,14 @@ function AgentCard({
             {agent.cwd ?? (agent.kind === "remote-acp" ? "not applicable" : "not reported yet")}
           </code>
         </div>
+        {recoveryState && lastSeenLabel && (
+          <p className="text-xs text-muted-foreground">Last seen {lastSeenLabel}</p>
+        )}
+        {recoveryState === "needs_attention" && (
+          <Button size="sm" variant="outline" onClick={() => setRecoveryOpen(true)}>
+            View reconnect steps
+          </Button>
+        )}
         <div className="flex gap-2">
           {canOpenSession && (
             <Button size="sm" variant="outline" onClick={() => setSessionOpen(true)}>
@@ -133,6 +161,16 @@ function AgentCard({
         />
       )}
       <ConsumerConnectionDialog agent={agent} open={connectOpen} onOpenChange={setConnectOpen} />
+      {recoveryState && (
+        <BridgeRecoveryDialog
+          agentLabel={agent.label}
+          machine={machine}
+          directory={agent.cwd}
+          recoveryState={recoveryState}
+          open={recoveryOpen}
+          onOpenChange={setRecoveryOpen}
+        />
+      )}
       {canRemove && (
         <RemoveAgentDialog
           agent={agent}

@@ -3,8 +3,10 @@ import {
   type AgentSessionStreamEventVO,
   type AnswerAgentSessionPermissionOutput,
   type ChannelFilesPromptBinding,
+  HOST_WORKDIR_META_KEY,
   type PromptAttachmentInput,
   parseBridgeSessionMeta,
+  readHostWorkdirMeta,
 } from "@acprouter/contract";
 import * as acp from "@agentclientprotocol/sdk";
 import { ORPCError } from "@orpc/server";
@@ -50,7 +52,7 @@ import {
   rememberSessionConfiguration,
 } from "./session-config-registry";
 import { requestSessionElicitation } from "./session-elicitation-relay";
-import { sweepAgentSessionEvents } from "./session-events-logic";
+import { maybeSweepAgentSessionEvents } from "./session-events-logic";
 import {
   answerSessionPermission,
   DEFAULT_PERMISSION_TIMEOUT_MS,
@@ -354,6 +356,16 @@ async function dialRemoteAcpConnectionForSession(
 }
 
 /**
+ * A consumer's host-workdir hint (`_meta.hostWorkdir`), forwarded verbatim and
+ * only to a bridged machine: the bridge decides whether and how to honour it
+ * (see `HOST_WORKDIR_META_KEY`). Remote ACP agents never receive it.
+ */
+function hostWorkdirMeta(agent: Pick<AgentPO, "kind">, hostWorkdir: unknown) {
+  const value = readHostWorkdirMeta({ [HOST_WORKDIR_META_KEY]: hostWorkdir });
+  return agent.kind === "bridged" && value !== undefined ? { [HOST_WORKDIR_META_KEY]: value } : {};
+}
+
+/**
  * One `session/new` per prompt-box conversation (spec §9 Phase 1 point 4) —
  * called once when the user opens the box, reused across every `prompt`
  * call in that conversation via `session/prompt`, exactly like a real ACP
@@ -374,15 +386,15 @@ async function dialRemoteAcpConnectionForSession(
  * rejected: standing up real, separate infrastructure (its own runtime
  * process) would be disproportionate to pull into a deliberately lean,
  * no-login, single-process, self-hostable OSS app (spec §8.1) for a sweep
- * this cheap. "Every new session" is a fine cadence for a self-hosted,
- * single-operator tool — frequent enough to bound growth, and a no-op read
- * (`WHERE created_at < cutoff` against an already-indexed column) the rest
- * of the time.
+ * this cheap, so the sweep rides on session starts — throttled to one
+ * bounded pass per process every `OPPORTUNISTIC_SWEEP_INTERVAL_MS` so a burst
+ * of new sessions never stacks sweeps. Hosts with their own scheduler (Buda)
+ * switch it off with `setSessionEventSweepOnSessionStart(false)`.
  */
 export async function startAgentSession(
   db: Database,
   agentId: string,
-  options: { consumerId?: string } = {},
+  options: { consumerId?: string; hostWorkdir?: unknown } = {},
 ): Promise<acp.NewSessionResponse> {
   const resolved = await resolveConnectionForNewSession(db, agentId);
   const { agent, connection } = resolved;
@@ -395,7 +407,7 @@ export async function startAgentSession(
     response = await connection.agent.request(acp.methods.agent.session.new, {
       cwd: agent.cwd ?? "/",
       mcpServers: [],
-      _meta: { registrySlug: agent.registrySlug },
+      _meta: { registrySlug: agent.registrySlug, ...hostWorkdirMeta(agent, options.hostWorkdir) },
     });
   } catch (error) {
     finishSourceCreation?.();
@@ -495,9 +507,9 @@ export async function startAgentSession(
     );
   }
   finishSourceCreation?.(sourcePersisted ? response.sessionId : undefined);
-  void sweepAgentSessionEvents(db).catch((error: unknown) => {
-    console.error(`[acprouter] retention sweep failed: ${String(error)}`);
-  });
+  // Throttled, single-flight and bounded; off entirely where the host
+  // schedules the sweep itself (Buda's scheduler tick).
+  maybeSweepAgentSessionEvents(db);
 
   return response;
 }
@@ -505,7 +517,7 @@ export async function startAgentSession(
 /** Attach the existing runtime; history is replayed separately by the consumer ACP handler. */
 export async function loadAgentSession(
   db: Database,
-  input: { agentId: string; sessionId: string },
+  input: { agentId: string; sessionId: string; hostWorkdir?: unknown },
   replay?: () => Promise<void>,
 ): Promise<acp.LoadSessionResponse> {
   const agent = await requireOwnedSession(db, input);
@@ -593,7 +605,7 @@ export async function loadAgentSession(
         sessionId: input.sessionId,
         cwd: agent.cwd ?? "/",
         mcpServers: [],
-        _meta: { registrySlug: agent.registrySlug },
+        _meta: { registrySlug: agent.registrySlug, ...hostWorkdirMeta(agent, input.hostWorkdir) },
       });
       rememberSessionCapabilities(
         input.sessionId,
@@ -937,6 +949,11 @@ export async function endAgentSession(
     });
     if (agent.kind === "remote-acp") {
       closeRemoteSessionConnection(input.sessionId);
+    } else {
+      // A machine bridge keeps one agent process per conversation; tell it this
+      // one is over so the process ends now instead of after its idle timeout.
+      // An older bridge without `session/close` answers "method not found".
+      await closeBridgedSession(connection, input.sessionId);
     }
     // The process those capabilities described is gone; a long-lived Router
     // must not accumulate one entry per session it ever ran.
@@ -945,6 +962,24 @@ export async function endAgentSession(
   } catch {
     return { ok: false };
   }
+}
+
+const BRIDGED_SESSION_CLOSE_TIMEOUT_MS = 5_000;
+
+async function closeBridgedSession(
+  connection: acp.ClientConnection,
+  sessionId: string,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    connection.agent.request(acp.methods.agent.session.close, { sessionId }),
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, BRIDGED_SESSION_CLOSE_TIMEOUT_MS);
+      timer.unref?.();
+    }),
+  ])
+    .catch(() => undefined)
+    .finally(() => clearTimeout(timer));
 }
 
 /**

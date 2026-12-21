@@ -1,6 +1,12 @@
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
-import { startWebSocketKeepalive } from "./ws-keepalive";
+import {
+  startWebSocketKeepalive,
+  WS_KEEPALIVE_INTERVAL_MS,
+  WS_KEEPALIVE_MAX_MISSED_PONGS,
+} from "./ws-keepalive";
 
 /**
  * Task #11, acceptance criterion 4 / spec §5.5a — the 30s ping/pong loop
@@ -97,5 +103,84 @@ describe("startWebSocketKeepalive", () => {
 
     expect(pinged).toBeGreaterThanOrEqual(1);
     expect(terminated).toBe(true);
+  });
+
+  it("defaults detect a gone peer within 30s of it going quiet", () => {
+    // Worst case: the peer freezes right after answering a ping, so detection
+    // takes one full interval plus maxMissed intervals.
+    expect(WS_KEEPALIVE_INTERVAL_MS * (WS_KEEPALIVE_MAX_MISSED_PONGS + 1)).toBeLessThanOrEqual(
+      20_000,
+    );
+    expect(WS_KEEPALIVE_MAX_MISSED_PONGS).toBeGreaterThanOrEqual(2);
+  });
+
+  it("rides out a pong that arrives late but before the miss limit", async () => {
+    let terminated = false;
+    let pongListener: (() => void) | undefined;
+    let pings = 0;
+    const fakeSocket = {
+      ping: () => {
+        pings++;
+        // Answer only every second ping: one miss at a time, never two in a row.
+        if (pings % 2 === 0) setTimeout(() => pongListener?.(), 1);
+      },
+      terminate: () => {
+        terminated = true;
+      },
+      on: (type: "pong", listener: () => void) => {
+        if (type === "pong") pongListener = listener;
+        return fakeSocket;
+      },
+    };
+    stops.push(startWebSocketKeepalive(fakeSocket, { intervalMs: 10, maxMissedPongs: 2 }));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(pings).toBeGreaterThanOrEqual(6);
+    expect(terminated).toBe(false);
+  });
+
+  it("terminates a real peer whose process is frozen (SIGSTOP), and never a live one", async () => {
+    wss = new WebSocketServer({ port: 0 });
+    const port = (wss.address() as { port: number }).port;
+    const sockets: WebSocket[] = [];
+    // biome-ignore lint/style/noNonNullAssertion: assigned synchronously above in this same test
+    wss!.on("connection", (socket) => sockets.push(socket));
+    const wsEntry = createRequire(import.meta.url).resolve("ws");
+    const peer = (marker: string) =>
+      spawn(
+        process.execPath,
+        [
+          "-e",
+          `const WebSocket = require(${JSON.stringify(wsEntry)}); const s = new WebSocket("ws://127.0.0.1:${port}"); s.on("open", () => console.log("open")); setInterval(() => {}, 1000); // ${marker}`,
+        ],
+        { stdio: ["ignore", "pipe", "inherit"] },
+      );
+    const frozen = peer("frozen");
+    const live = peer("live");
+    try {
+      for (const child of [frozen, live])
+        await new Promise<void>((resolve) => child.stdout?.once("data", () => resolve()));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(sockets).toHaveLength(2);
+      const closedAt = new Map<WebSocket, number>();
+      for (const socket of sockets) {
+        socket.on("close", () => closedAt.set(socket, Date.now()));
+        stops.push(startWebSocketKeepalive(socket, { intervalMs: 50, maxMissedPongs: 3 }));
+      }
+      // Let both answer a few pings first, then freeze one process.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      const frozeAt = Date.now();
+      frozen.kill("SIGSTOP");
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      const closed = [...closedAt.entries()];
+      expect(closed).toHaveLength(1);
+      const [, at] = closed[0] as [WebSocket, number];
+      // 3 missed pongs at 50ms: cut off after ~150–200ms, well before 600ms.
+      expect(at - frozeAt).toBeLessThan(400);
+      expect(sockets.filter((socket) => socket.readyState === WebSocket.OPEN)).toHaveLength(1);
+    } finally {
+      frozen.kill("SIGCONT");
+      frozen.kill("SIGKILL");
+      live.kill("SIGKILL");
+    }
   });
 });

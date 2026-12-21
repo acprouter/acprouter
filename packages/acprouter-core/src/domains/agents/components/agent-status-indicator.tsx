@@ -1,4 +1,5 @@
 import type { AgentStatus } from "@acprouter/contract";
+import type { BridgeRecoveryState } from "../utils/bridge-recovery";
 
 const STATUS_LABEL: Record<AgentStatus, string> = {
   connected: "Connected",
@@ -19,6 +20,7 @@ const STATUS_DOT_CLASS: Record<AgentStatus, string> = {
 
 interface AgentStatusIndicatorProps {
   status: AgentStatus;
+  recoveryState?: BridgeRecoveryState | null;
   /** The acceptance-criterion-10 "exact next step" — shown inline (and as a hover tooltip) for the two states where it exists, never for `connected`/`disconnected`. */
   statusDetail: string | null;
 }
@@ -29,13 +31,27 @@ interface AgentStatusIndicatorProps {
  * vs. destructive-red) and each carries its own detail string, so "connected
  * but needs sign-in" is never confusable with "actually broken".
  */
-export function AgentStatusIndicator({ status, statusDetail }: AgentStatusIndicatorProps) {
+export function AgentStatusIndicator({
+  status,
+  statusDetail,
+  recoveryState,
+}: AgentStatusIndicatorProps) {
   const showDetail = statusDetail && (status === "auth_required" || status === "error");
+  const label =
+    status === "disconnected" && recoveryState === "reconnecting"
+      ? "Reconnecting"
+      : status === "disconnected" && recoveryState === "needs_attention"
+        ? "Connection needs attention"
+        : STATUS_LABEL[status];
+  const dotClass =
+    status === "disconnected" && recoveryState === "needs_attention"
+      ? "bg-status-warning"
+      : STATUS_DOT_CLASS[status];
 
   return (
     <div className="flex min-w-0 items-center gap-2">
-      <span className={`h-2 w-2 shrink-0 rounded-full ${STATUS_DOT_CLASS[status]}`} />
-      <span className="text-sm font-medium">{STATUS_LABEL[status]}</span>
+      <span className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`} />
+      <span className="text-sm font-medium">{label}</span>
       {showDetail && (
         <span
           className={`truncate text-xs ${status === "error" ? "text-destructive" : "text-muted-foreground"}`}

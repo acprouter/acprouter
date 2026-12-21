@@ -231,6 +231,55 @@ describe("acceptMachineBridgeConnection", () => {
     await waitFor(async () => (await agentRowFor(machineId))?.status === "disconnected");
   });
 
+  it("a reconnect stays online when the machine's previous socket closes late", async () => {
+    // A laptop that slept or switched networks redials before the Router has
+    // noticed its old socket is dead; that old socket's close arrives last.
+    const machineId = await createMachine();
+    const meta: BridgeInitializeMeta = {
+      registrySlug: "codex-acp",
+      cwd: "C:\\work",
+      detectedVersion: "0.156.1",
+      authState: "ok",
+      authDetail: null,
+    };
+    const dial = async () => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}?machineId=${machineId}`);
+      const connection = await new Promise<acp.AgentConnection>((resolve, reject) => {
+        socket.once("open", () =>
+          resolve(buildFakeMachineAgentWithMeta(meta).connect(streamFromWebSocket(socket))),
+        );
+        socket.once("error", reject);
+      });
+      return { socket, connection };
+    };
+
+    const old = await dial();
+    await waitFor(async () => (await agentRowFor(machineId))?.status === "connected");
+    const oldBridge = getMachineBridge(machineId);
+
+    const current = await dial();
+    await waitFor(async () => {
+      const bridge = getMachineBridge(machineId);
+      return Boolean(bridge) && bridge !== oldBridge;
+    });
+
+    const oldClosed = new Promise((resolve) => old.socket.once("close", resolve));
+    old.socket.close();
+    old.connection.close();
+    await oldClosed;
+    // Give the server-side close handler (fire-and-forget DB writes) time to land.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    expect(getMachineBridge(machineId)).toBeDefined();
+    expect((await agentRowFor(machineId))?.status).toBe("connected");
+    expect(await statusOf(machineId)).toBe("online");
+
+    current.socket.close();
+    current.connection.close();
+    await waitFor(async () => (await agentRowFor(machineId))?.status === "disconnected");
+    expect(await statusOf(machineId)).toBe("offline");
+  });
+
   it("a bridged agent's row keeps the MACHINE's tenant ownerId, not whatever context (or lack of one) happens to be ambient during the WS bridge", async () => {
     // Mint+redeem under a real member context — the machine row's ownerId
     // is "tenant-a", exactly like a real hosted host's dashboard flow.

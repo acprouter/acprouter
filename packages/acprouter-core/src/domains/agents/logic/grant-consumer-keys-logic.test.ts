@@ -16,7 +16,11 @@ import {
 import { upsertBridgedAgent } from "./agents-logic";
 import { registerConsumerAcpConnection } from "./consumer-acp-registry";
 import { resolveConsumerApiKeyId, revokeConsumerApiKey } from "./consumer-api-keys-logic";
-import { attachGrantConsumerKey, revokeGrantConsumerKey } from "./grant-consumer-keys-logic";
+import {
+  attachGrantConsumerKey,
+  listGrantRouterAgents,
+  revokeGrantConsumerKey,
+} from "./grant-consumer-keys-logic";
 import { revokeRouterEnrollmentGrantCascadeCore } from "./grant-revocation-cascade-core";
 import { hashToken } from "./machines-logic";
 
@@ -105,6 +109,105 @@ describe("attachGrantConsumerKey — one-click connect to an already bridged age
       preferredSlugs,
       serverOrigin: ORIGIN,
     });
+
+  it("lists only the live grant space, with offline computers visible and removed agents excluded", async () => {
+    const grantId = await seedGrant("grant_list");
+    const online = await seedAgent({
+      machineId: "m_on",
+      slug: "codex-acp",
+      lastSeenAt: new Date(3_000),
+    });
+    const offline = await seedAgent({
+      machineId: "m_off",
+      slug: "claude-acp",
+      lastSeenAt: new Date(2_000),
+      online: false,
+    });
+    const removed = await seedAgent({
+      machineId: "m_removed",
+      slug: "codex-acp",
+      lastSeenAt: new Date(4_000),
+    });
+    await db
+      .update(acprouterAgents)
+      .set({ deletedAt: new Date() })
+      .where(eq(acprouterAgents.id, removed));
+    await seedAgent({
+      machineId: "m_other",
+      slug: "codex-acp",
+      lastSeenAt: new Date(5_000),
+      spaceId: "space_other",
+    });
+    expect(await listGrantRouterAgents(db, grantId)).toEqual([
+      {
+        agentId: online,
+        registrySlug: "codex-acp",
+        agentLabel: "Codex",
+        machineId: "m_on",
+        machineLabel: "Machine m_on",
+        status: "online",
+      },
+      {
+        agentId: offline,
+        registrySlug: "claude-acp",
+        agentLabel: "Claude Code",
+        machineId: "m_off",
+        machineLabel: "Machine m_off",
+        status: "offline",
+      },
+    ]);
+    await db
+      .update(acprouterRouterEnrollmentGrants)
+      .set({ revokedAt: new Date() })
+      .where(eq(acprouterRouterEnrollmentGrants.id, grantId));
+    expect(await listGrantRouterAgents(db, grantId)).toEqual([]);
+  });
+
+  it("attaches the chosen agent instead of preferring another machine", async () => {
+    const grantId = await seedGrant("grant_choice");
+    await seedAgent({ machineId: "m_codex", slug: "codex-acp", lastSeenAt: new Date(3_000) });
+    const chosen = await seedAgent({
+      machineId: "m_claude",
+      slug: "claude-acp",
+      lastSeenAt: new Date(1_000),
+    });
+    const result = await attachGrantConsumerKey(db, {
+      grantId,
+      agentId: chosen,
+      consumerKeyHash: hashToken("ack_chosen"),
+      serverOrigin: ORIGIN,
+    });
+    expect(result).toMatchObject({ outcome: "attached", agentId: chosen });
+    expect(await resolveConsumerApiKeyId(db, chosen, "ack_chosen")).toBeTruthy();
+  });
+
+  it("does not substitute another agent for a selected offline or foreign computer", async () => {
+    const grantId = await seedGrant("grant_no_substitute");
+    await seedAgent({ machineId: "m_on", slug: "codex-acp", lastSeenAt: new Date() });
+    const offline = await seedAgent({
+      machineId: "m_off",
+      slug: "codex-acp",
+      lastSeenAt: new Date(),
+      online: false,
+    });
+    const foreign = await seedAgent({
+      machineId: "m_foreign",
+      slug: "codex-acp",
+      lastSeenAt: new Date(),
+      spaceId: "space_other",
+    });
+    for (const agentId of [offline, foreign, "missing_agent"]) {
+      expect(
+        await attachGrantConsumerKey(db, {
+          grantId,
+          agentId,
+          consumerKeyHash: hashToken(`ack_${agentId}`),
+          serverOrigin: ORIGIN,
+        }),
+      ).toEqual({ outcome: "no_online_agent" });
+    }
+    expect(await db.select().from(acprouterConsumerApiKeys)).toHaveLength(0);
+  });
 
   it("prefers Codex over a more recently seen Claude Code, then the newest Codex machine", async () => {
     const grantId = await seedGrant("grant_prefer");

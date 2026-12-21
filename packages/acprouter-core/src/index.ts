@@ -54,6 +54,7 @@ export {
   type AttachGrantConsumerKeyParams,
   type AttachGrantConsumerKeyResult,
   attachGrantConsumerKey,
+  listGrantRouterAgents,
   revokeGrantConsumerKey,
 } from "./domains/agents/logic/grant-consumer-keys-logic";
 export { revokeRouterEnrollmentGrantCascadeCore } from "./domains/agents/logic/grant-revocation-cascade-core";
@@ -88,6 +89,13 @@ export {
   verifyMachineBridgeCredential,
 } from "./domains/agents/logic/machines-logic";
 export {
+  type AcprouterPurgeCounts,
+  type AcprouterPurgeResult,
+  emptyAcprouterPurgeCounts,
+  purgeAcprouterConsumerKeyData,
+  purgeAcprouterOwnerData,
+} from "./domains/agents/logic/owner-data-purge";
+export {
   fetchProtocolMatrix,
   fetchRegistry,
   getAgentCatalog,
@@ -116,9 +124,13 @@ export {
   appendSessionEvent,
   listSessionEvents,
   MAX_EVENTS_PER_SESSION,
+  maybeSweepAgentSessionEvents,
+  OPPORTUNISTIC_SWEEP_INTERVAL_MS,
   RETENTION_WINDOW_MS,
+  type RetentionSweepOptions,
   type RetentionSweepResult,
   readOwnedSessionHistoryPage,
+  setSessionEventSweepOnSessionStart,
   sweepAgentSessionEvents,
 } from "./domains/agents/logic/session-events-logic";
 export {

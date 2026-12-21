@@ -94,10 +94,14 @@ describe("sessions-logic persistence (task #12)", () => {
   /** A fake CLI-side agent that actually answers `session/new` and `session/prompt` for real, streaming one real `session/update` before resolving — standing in for `bridge-agent.ts` (task #8) the same way `machine-bridge-connection.integration.test.ts`'s fakes do. */
   function buildFakeCli(
     meta: BridgeInitializeMeta,
-    opts?: { onSessionNew?: () => Promise<void> },
+    opts?: {
+      onSessionNew?: (params: acp.NewSessionRequest) => Promise<void>;
+      /** Given: the bridge supports `session/close` and records each one. */
+      onSessionClose?: (params: acp.CloseSessionRequest) => void;
+    },
   ): acp.AgentApp {
     let nextSessionId = 0;
-    return acp
+    const app = acp
       .agent({ name: "fake-cli" })
       .onRequest(acp.methods.agent.initialize, () => ({
         protocolVersion: acp.PROTOCOL_VERSION,
@@ -105,8 +109,8 @@ describe("sessions-logic persistence (task #12)", () => {
         authMethods: [],
         _meta: meta,
       }))
-      .onRequest(acp.methods.agent.session.new, async () => {
-        await opts?.onSessionNew?.();
+      .onRequest(acp.methods.agent.session.new, async (ctx) => {
+        await opts?.onSessionNew?.(ctx.params);
         nextSessionId += 1;
         return { sessionId: `sess_fake_${nextSessionId}` };
       })
@@ -120,6 +124,13 @@ describe("sessions-logic persistence (task #12)", () => {
         });
         return { stopReason: "end_turn" };
       });
+    const onSessionClose = opts?.onSessionClose;
+    return onSessionClose
+      ? app.onRequest(acp.methods.agent.session.close, (ctx) => {
+          onSessionClose(ctx.params);
+          return {};
+        })
+      : app;
   }
 
   async function connectFakeMachine(machineId: string, agentApp: acp.AgentApp) {
@@ -335,6 +346,43 @@ describe("sessions-logic persistence (task #12)", () => {
     agentConnection.close();
   });
 
+  it("forwards a consumer's host-workdir hint to the bridged machine, verbatim and only when bounded", async () => {
+    const received: acp.NewSessionRequest[] = [];
+    const machineId = await createMachine();
+    const { cliSocket, agentConnection } = await connectFakeMachine(
+      machineId,
+      buildFakeCli(
+        {
+          registrySlug: "codex-acp",
+          cwd: "/home/user/projects/hint",
+          detectedVersion: "0.9.0",
+          authState: "ok",
+          authDetail: null,
+        },
+        { onSessionNew: async (params) => void received.push(params) },
+      ),
+    );
+    let agentId: string | undefined;
+    await waitFor(async () => {
+      agentId = (await listAgents(db)).find((a) => a.machineId === machineId)?.id;
+      return agentId !== undefined;
+    });
+    if (!agentId) throw new Error("agent row never appeared");
+
+    const hint = { protocolVersion: 1, workdir: "/agent", executionIdentity: { nonce: "n" } };
+    await startAgentSession(db, agentId, { hostWorkdir: hint });
+    await startAgentSession(db, agentId);
+    await startAgentSession(db, agentId, { hostWorkdir: { blob: "x".repeat(9000) } });
+    expect(received.map((params) => params._meta)).toEqual([
+      { registrySlug: "codex-acp", hostWorkdir: hint },
+      { registrySlug: "codex-acp" },
+      { registrySlug: "codex-acp" },
+    ]);
+
+    cliSocket.close();
+    agentConnection.close();
+  });
+
   it("endAgentSession marks the session row ended", async () => {
     const machineId = await createMachine();
     const { cliSocket, agentConnection } = await connectFakeMachine(
@@ -364,6 +412,37 @@ describe("sessions-logic persistence (task #12)", () => {
     const result = await endAgentSession(db, { agentId, sessionId });
     expect(result.ok).toBe(true);
     await waitFor(async () => (await statusOf(sessionId)) === "ended");
+
+    cliSocket.close();
+    agentConnection.close();
+  });
+
+  it("endAgentSession asks the machine to close the session, so its agent process ends now", async () => {
+    const machineId = await createMachine();
+    const closed: string[] = [];
+    const { cliSocket, agentConnection } = await connectFakeMachine(
+      machineId,
+      buildFakeCli(
+        {
+          registrySlug: "codex-acp",
+          cwd: "/home/user/projects/other",
+          detectedVersion: "0.9.0",
+          authState: "ok",
+          authDetail: null,
+        },
+        { onSessionClose: (params) => closed.push(params.sessionId) },
+      ),
+    );
+    let agentId: string | undefined;
+    await waitFor(async () => {
+      agentId = (await listAgents(db)).find((a) => a.machineId === machineId)?.id;
+      return agentId !== undefined;
+    });
+    if (!agentId) throw new Error("agent row never appeared");
+
+    const { sessionId } = await startAgentSession(db, agentId);
+    expect((await endAgentSession(db, { agentId, sessionId })).ok).toBe(true);
+    expect(closed).toEqual([sessionId]);
 
     cliSocket.close();
     agentConnection.close();

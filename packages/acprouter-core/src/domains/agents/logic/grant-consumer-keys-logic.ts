@@ -1,5 +1,5 @@
-import type { ConsumerApiKeyVO } from "@acprouter/contract";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import type { ConsumerApiKeyVO, GrantRouterAgentVO } from "@acprouter/contract";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { generateNanoID } from "openlib/nanoid";
 import type { Database } from "../../../db";
 import {
@@ -28,6 +28,8 @@ export type AttachGrantConsumerKeyResult =
 
 export interface AttachGrantConsumerKeyParams {
   grantId: string;
+  /** Explicit user choice, scoped to the grant and rechecked for availability. */
+  agentId?: string;
   /** Lowercase hex SHA-256 of a consumer secret the caller generated and keeps. */
   consumerKeyHash: string;
   /**
@@ -38,6 +40,48 @@ export interface AttachGrantConsumerKeyParams {
   preferredSlugs?: string[];
   label?: string;
   serverOrigin: string;
+}
+
+/** Lists computers only in the caller's live grant space, including offline choices. */
+export async function listGrantRouterAgents(
+  db: Database,
+  grantId: string,
+): Promise<GrantRouterAgentVO[]> {
+  const rows = await db
+    .select({
+      agentId: acprouterAgents.id,
+      registrySlug: acprouterAgents.registrySlug,
+      agentLabel: acprouterAgents.label,
+      machineId: acprouterMachines.id,
+      machineLabel: acprouterMachines.label,
+      agentStatus: acprouterAgents.status,
+      machineStatus: acprouterMachines.status,
+    })
+    .from(acprouterRouterEnrollmentGrants)
+    .innerJoin(
+      acprouterAgents,
+      eq(acprouterAgents.ownerId, acprouterRouterEnrollmentGrants.acprouterSpaceId),
+    )
+    .innerJoin(
+      acprouterMachines,
+      and(
+        eq(acprouterMachines.id, acprouterAgents.machineId),
+        eq(acprouterMachines.ownerId, acprouterRouterEnrollmentGrants.acprouterSpaceId),
+      ),
+    )
+    .where(
+      and(
+        eq(acprouterRouterEnrollmentGrants.id, grantId),
+        isNull(acprouterRouterEnrollmentGrants.revokedAt),
+        eq(acprouterAgents.kind, "bridged"),
+        isNull(acprouterAgents.deletedAt),
+      ),
+    )
+    .orderBy(desc(acprouterMachines.lastSeenAt), acprouterAgents.id);
+  return rows.map(({ agentStatus, machineStatus, ...agent }) => ({
+    ...agent,
+    status: agentStatus === "connected" && machineStatus === "online" ? "online" : "offline",
+  }));
 }
 
 /** Postgres `unique_violation`, direct or drizzle-wrapped. */
@@ -88,6 +132,7 @@ async function resolveExistingHash(
   grantId: string,
   consumerKeyHash: string,
   serverOrigin: string,
+  agentId?: string,
 ): Promise<AttachGrantConsumerKeyResult | null> {
   const [existing] = await db
     .select({ key: acprouterConsumerApiKeys, binding: acprouterGrantConsumerKeys })
@@ -103,7 +148,8 @@ async function resolveExistingHash(
     !existing.binding ||
     existing.binding.grantId !== grantId ||
     existing.binding.revokedAt ||
-    existing.key.revokedAt
+    existing.key.revokedAt ||
+    (agentId && existing.binding.agentId !== agentId)
   )
     return { outcome: "rejected", reason: "hash_conflict" };
   return attachedView(db, existing.key.id, existing.binding.agentId, serverOrigin);
@@ -114,7 +160,8 @@ async function resolveExistingHash(
  * that is ALREADY bridged and connected in the grant's Router space, instead
  * of minting a pairing command for a new machine. Picks the first allowed
  * slug in `preferredSlugs` order, and within a slug the machine seen most
- * recently. The key is tied to the grant (`acprouter_grant_consumer_keys`),
+ * recently. An explicit `agentId` restricts the choice to that computer,
+ * with no fallback. The key is tied to the grant (`acprouter_grant_consumer_keys`),
  * so revoking the grant revokes it.
  *
  * Trusts `grantId` (the route derives it from the caller's own OAuth token
@@ -132,6 +179,7 @@ export async function attachGrantConsumerKey(
     input.grantId,
     input.consumerKeyHash,
     input.serverOrigin,
+    input.agentId,
   );
   if (existing) return existing;
 
@@ -159,6 +207,7 @@ export async function attachGrantConsumerKey(
         eq(acprouterAgents.status, "connected"),
         eq(acprouterMachines.status, "online"),
         isNull(acprouterAgents.deletedAt),
+        ...(input.agentId ? [eq(acprouterAgents.id, input.agentId)] : []),
         ...(slugs.length ? [inArray(acprouterAgents.registrySlug, slugs)] : []),
       ),
     );
@@ -185,7 +234,17 @@ export async function attachGrantConsumerKey(
       const [agent] = await tx
         .select({ id: acprouterAgents.id })
         .from(acprouterAgents)
-        .where(and(eq(acprouterAgents.id, chosen.agentId), isNull(acprouterAgents.deletedAt)))
+        .innerJoin(acprouterMachines, eq(acprouterMachines.id, acprouterAgents.machineId))
+        .where(
+          and(
+            eq(acprouterAgents.id, chosen.agentId),
+            eq(acprouterAgents.ownerId, grant.acprouterSpaceId),
+            eq(acprouterMachines.ownerId, grant.acprouterSpaceId),
+            eq(acprouterAgents.status, "connected"),
+            eq(acprouterMachines.status, "online"),
+            isNull(acprouterAgents.deletedAt),
+          ),
+        )
         .for("update");
       if (!agent) return "agent_removed" as const;
       await tx.insert(acprouterConsumerApiKeys).values({
@@ -213,6 +272,7 @@ export async function attachGrantConsumerKey(
       input.grantId,
       input.consumerKeyHash,
       input.serverOrigin,
+      input.agentId,
     );
     if (!resolved) throw new Error("attachGrantConsumerKey lost an insert race to nothing.");
     return resolved;

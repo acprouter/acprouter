@@ -134,9 +134,26 @@ const ConsumerKeyHashSchema = z
  */
 export const AttachGrantConsumerKeyInputSchema = z.object({
   consumerKeyHash: ConsumerKeyHashSchema,
+  /** When supplied, attach only this agent; never silently substitute another computer. */
+  agentId: z.string().min(1).max(200).optional(),
   preferredSlugs: z.array(z.string().min(1).max(100)).max(10).optional(),
 });
 export type AttachGrantConsumerKeyInput = z.infer<typeof AttachGrantConsumerKeyInputSchema>;
+
+/** Grant-scoped computer choices; no consumer keys or credentials enter this view. */
+export const GrantRouterAgentVOSchema = z.object({
+  agentId: z.string(),
+  registrySlug: z.string().nullable(),
+  agentLabel: z.string(),
+  machineId: z.string().nullable(),
+  machineLabel: z.string().nullable(),
+  status: z.enum(["online", "offline"]),
+});
+export type GrantRouterAgentVO = z.infer<typeof GrantRouterAgentVOSchema>;
+export const ListGrantRouterAgentsOutputSchema = z.object({
+  agents: z.array(GrantRouterAgentVOSchema),
+});
+export type ListGrantRouterAgentsOutput = z.infer<typeof ListGrantRouterAgentsOutputSchema>;
 
 export const AttachGrantConsumerKeyOutputSchema = z.discriminatedUnion("outcome", [
   z.object({
