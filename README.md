@@ -51,7 +51,7 @@ directly on the dashboard; there's no login screen, because there is no login in
 Sidebar → **Agents** → **Add** → *Claude Code*, *Codex*, or *CodeBuddy Code*. The dialog shows a one-line command:
 
 ```bash
-npx @acprouter/cli connect --server http://<router> --token <one-time>
+npx @acprouter/cli@latest connect --server http://<router> --token <one-time>
 ```
 
 Run it on the machine where the agent is installed (not on the Router's own machine, unless they're the
@@ -59,12 +59,92 @@ same box). The CLI detects the agent, drives sign-in if the agent demands one, a
 connection back to the Router — no port forwarding, no inbound firewall rule needed on that machine. The
 card in the dashboard goes green once it's connected, showing the detected version and working directory.
 
-`npx @acprouter/cli --help` documents the rest of the CLI surface (`status`, `restart`, `stop`, `logs`,
-`agents ls`) — see `apps/acprouter-cli/package.json`'s description for what it is: the local bridge that
-makes the connect command above work.
-
 *Buda* agents (already ACP-native over WebSocket) skip the CLI entirely — the Add dialog just takes an
 endpoint and an API key.
+
+### Optional command-line installation
+
+The dashboard command works without a separate install. To use `acprouter` from any directory,
+install the official CLI globally with pnpm and make sure the pnpm global bin directory is on your
+`PATH` (see `pnpm setup`).
+
+```bash
+pnpm add -g @acprouter/cli
+acprouter status
+acprouter update --check
+```
+
+The installed CLI shares the same bridge and configuration as the dashboard command. You can
+also replace `npx @acprouter/cli@latest` with `acprouter` in a new connection command. Keep the
+`connect --server … --token …` arguments unchanged.
+
+For a project-local install, run `pnpm add @acprouter/cli` and use `pnpm exec acprouter status`,
+`pnpm exec acprouter update` or `pnpm exec acprouter stop` in the project.
+The unscoped npm package `acprouter` belongs to another project. To use that dependency name
+locally, install the official package with `pnpm add acprouter@npm:@acprouter/cli@latest`.
+
+### Keep the bridge available after reboot
+
+After the first `connect`, install ACP Router as a per-user operating-system service:
+
+```bash
+acprouter install
+acprouter status
+```
+
+The command uses `systemd --user` on Linux, a `launchd` LaunchAgent on macOS, and a current-user
+Scheduled Task on Windows. It starts the existing enrolled bridge immediately, restarts it after a
+crash, and starts it again when the user service manager runs after login or reboot. The service uses
+the same `~/.acprouter` enrollment, agent working directory, and logs. It does not copy the one-time
+enrollment token into the service definition.
+
+On a headless Linux machine that must start before a user logs in, an administrator can enable the
+user manager to linger:
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+This changes the account's boot policy and is intentionally not enabled automatically by
+`acprouter install`. Without linger, the normal `systemd --user` manager starts the bridge at the
+next user login. `acprouter status --json` reports the native manager state separately from the
+bridge PID, heartbeat, and Router WebSocket state.
+
+To remove the native service while keeping the enrollment and logs, run:
+
+```bash
+acprouter uninstall
+acprouter start
+```
+
+After uninstall, `start` returns to the existing detached-process behavior. If a platform service
+manager is unavailable, use the same manual `start` command and inspect `acprouter doctor` or
+`acprouter logs -f`.
+
+### Manage a paired computer
+
+| Goal | Command | What to expect |
+| --- | --- | --- |
+| Resume after a reboot or stop | `acprouter start` | Reuses the saved enrollment. Running it twice keeps the same bridge. Use `--foreground` to stay attached. |
+| Install reboot persistence | `acprouter install` | Registers and starts the native per-user service. Safe to repeat. |
+| Wait for the Router | `acprouter wait --timeout 30` | Exits successfully on a connected WebSocket heartbeat. Exits nonzero on timeout. |
+| Check the local process and its connection | `acprouter status` | Reports process state, Router WebSocket state and the installed and running versions when available. |
+| Diagnose an issue | `acprouter doctor` | Checks enrollment, process, transport and the configured agent. Problems produce recovery suggestions and exit code 1. |
+| Find local agent tools | `acprouter agents list` | Same detection as `acprouter agents ls`. |
+| Inspect live output | `acprouter logs -n 20 -f` | Shows the last 20 lines, then follows new entries across log rotation. Ctrl+C stops the viewer. |
+| Compare versions | `acprouter update --check` | Reads the latest official release from the registry without installing it. |
+| Upgrade the installed CLI | `acprouter update` | Updates the corresponding pnpm or npm installation and leaves the running bridge alone. |
+| Switch the running version | `acprouter restart` | Stops the current bridge and launches a new one. |
+| Disconnect | `acprouter stop` | Stops the bridge and keeps its enrollment for the next start. |
+| Remove reboot persistence | `acprouter uninstall` | Removes only the native service. Enrollment, credentials, and logs remain. |
+
+Use `--json` for automation. For example, `acprouter start --json && acprouter wait --timeout 30 --json`
+waits for the saved bridge to connect. A running process may still be reconnecting. The `connected`
+field reflects the latest WebSocket heartbeat and is `null` without a fresh sample for this PID.
+Agent sign-in is a separate check. Older bridges may omit their version.
+
+`acprouter logs --json` writes one JSON object per line. Use `-n 0 -f` to stream only new lines.
+Logs may contain private machine details. Prefer `acprouter doctor --json` when sharing diagnostics.
 
 ## Connecting Zed or JetBrains
 
