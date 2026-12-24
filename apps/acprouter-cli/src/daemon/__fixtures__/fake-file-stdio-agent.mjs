@@ -29,7 +29,19 @@ input.on("line", async (line) => {
         .map((part) => part.text)
         .join("\n");
       let answer = "PONG";
-      if (text.startsWith("CHANNEL_FILES_TEST:")) {
+      if (text.startsWith("DASHBOARD_FILES_TEST")) {
+        const { inputs, outputDirectory } = JSON.parse(text.split("\n").at(-1));
+        const bytes = inputs.length ? await readFile(inputs[0].path) : Buffer.from("export");
+        await writeFile(path.join(outputDirectory, "copy.bin"), bytes);
+        send({
+          method: "session/update",
+          params: {
+            sessionId: request.params.sessionId,
+            update: { sessionUpdate: "session_info_update", title: text },
+          },
+        });
+        answer = "[send:copy.bin]";
+      } else if (text.startsWith("CHANNEL_FILES_TEST:")) {
         const details = JSON.parse(text.slice("CHANNEL_FILES_TEST:".length));
         const bytes = await readFile(details.input);
         await writeFile(path.join(details.output, "copy.bin"), bytes);

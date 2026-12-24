@@ -19,7 +19,12 @@ import {
   MACHINE_BRIDGE_CLOSE_CODE,
 } from "./machine-bridge-connection";
 import { getMachineBridge, rememberMachineSession } from "./machine-bridge-registry";
-import { listMachines, mintEnrollmentToken, redeemEnrollmentToken } from "./machines-logic";
+import {
+  listMachines,
+  markMachineOnline,
+  mintEnrollmentToken,
+  redeemEnrollmentToken,
+} from "./machines-logic";
 import { registerSessionElicitationHandler } from "./session-elicitation-relay";
 import {
   answerSessionPermission,
@@ -278,6 +283,29 @@ describe("acceptMachineBridgeConnection", () => {
     current.connection.close();
     await waitFor(async () => (await agentRowFor(machineId))?.status === "disconnected");
     expect(await statusOf(machineId)).toBe("offline");
+  });
+
+  it("a close on an old Router cannot undo a newer handshake in the shared database", async () => {
+    const machineId = await createMachine();
+    const { cliSocket } = await connectFakeMachine(
+      machineId,
+      buildFakeMachineAgentWithMeta({
+        registrySlug: "codex-acp",
+        cwd: "/work",
+        detectedVersion: null,
+        authState: "ok",
+        authDetail: null,
+      }),
+    );
+    await waitFor(async () => (await agentRowFor(machineId))?.status === "connected");
+    const agent = await agentRowFor(machineId);
+    // Another process (or a delayed close write) cannot use this Router's
+    // in-memory registry to tell that the machine has already reconnected.
+    await markMachineOnline(db, machineId);
+    cliSocket.terminate();
+    await waitFor(async () => !getMachineBridge(machineId));
+    expect(await statusOf(machineId)).toBe("online");
+    expect(await agentRowFor(machineId)).toMatchObject({ id: agent?.id, status: "connected" });
   });
 
   it("a bridged agent's row keeps the MACHINE's tenant ownerId, not whatever context (or lack of one) happens to be ambient during the WS bridge", async () => {

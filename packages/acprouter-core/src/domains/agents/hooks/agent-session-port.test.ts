@@ -114,6 +114,27 @@ describe("createAgentSessionPort", () => {
     });
   });
 
+  it("can request an export without uploading or restarting the session", async () => {
+    const receiveFilesRef = { current: true };
+    const orpc = createOrpc();
+    const port = createAgentSessionPort(createDeps({ orpc, receiveFilesRef }));
+    const signal = new AbortController().signal;
+    await port.prompt("current-session", "Export", undefined, signal);
+    expect(orpc.agents.sessions.prompt).toHaveBeenLastCalledWith({
+      agentId: "agent-1",
+      sessionId: "current-session",
+      text: "Export",
+      receiveFiles: true,
+    });
+    expect(receiveFilesRef.current).toBe(false);
+    await port.prompt("current-session", "Continue", undefined, signal);
+    expect(orpc.agents.sessions.prompt).toHaveBeenLastCalledWith({
+      agentId: "agent-1",
+      sessionId: "current-session",
+      text: "Continue",
+    });
+  });
+
   describe("history", () => {
     it("folds in the previous session's history as scrollback ahead of the current session's own history", async () => {
       const previousEvents: AgentSessionStreamEventVO[] = [

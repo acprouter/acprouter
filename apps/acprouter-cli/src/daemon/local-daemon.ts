@@ -244,8 +244,7 @@ export interface SpawnDetachedDependencies {
  * flashes a console window) has a known Node/Windows combination that fails
  * the underlying spawn syscall with `EINVAL` — retrying once with
  * `windowsHide: false` on that specific failure is the same fallback
- * `apps/buda-connector/src/daemon-client.ts`'s `spawnDetachedDaemonProcess`
- * uses for the identical problem. A no-op on POSIX: `windowsHide` has no
+ * Buda Connector uses. On POSIX, `windowsHide` has no
  * meaning there, so the single attempt always applies and either succeeds or
  * fails for an unrelated reason (nothing left to retry into).
  */

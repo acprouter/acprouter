@@ -430,7 +430,7 @@
     {
       "id": "codex-acp",
       "name": "Codex",
-      "registryVersion": "1.2.0",
+      "registryVersion": "2.17.0",
       "repository": "https://github.com/agentclientprotocol/codex-acp",
       "website": null,
       "distribution": "npx",
@@ -440,13 +440,13 @@
         "message": null
       },
       "protocolVersion": 1,
-      "agentInfoVersion": "1.2.0",
+      "agentInfoVersion": "2.17.0",
       "authMethods": ["agent"],
       "setModelSignal": false,
       "capabilities": {
         "loadSession": true,
         "sessionList": true,
-        "sessionFork": false,
+        "sessionFork": true,
         "sessionResume": true,
         "sessionStop": false,
         "setModel": false
@@ -463,9 +463,9 @@
           "message": "Authentication required"
         },
         "session/fork": {
-          "status": "method_not_found",
-          "code": -32601,
-          "message": "\"Method not found\": session/fork"
+          "status": "auth_required",
+          "code": -32000,
+          "message": "Authentication required"
         },
         "session/resume": {
           "status": "auth_required",
@@ -478,17 +478,17 @@
           "message": "\"Method not found\": session/stop"
         },
         "session/set_model": {
-          "status": "error",
-          "code": -32603,
-          "message": "Internal error"
+          "status": "resource_not_found",
+          "code": -32002,
+          "message": "Session sess_matrix_probe not found"
         }
       },
       "stderrTail": null,
-      "commandPreview": "npx --prefix /home/runner/work/_temp/matrix-sandbox/npx/codex-acp --yes",
-      "workspaceCwd": "/home/runner/work/_temp/matrix-sandbox/npx/codex-acp/workspace",
-      "durationSeconds": 5.152,
+      "commandPreview": "npx --yes @agentclientprotocol/codex-acp@2.17.0",
+      "workspaceCwd": "<isolated-workspace>",
+      "durationSeconds": 2.159,
       "processExitCode": -15,
-      "probedAt": "2026-08-13T06:47:22+00:00",
+      "probedAt": "2026-12-23T08:34:25+00:00",
       "reusedFromPrevious": false
     },
     {

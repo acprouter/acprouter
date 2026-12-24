@@ -879,6 +879,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       const token = Symbol("configuration request");
       session.activeConfig = token;
       const revision = session.configRevision;
+      const modeRevision = session.modeRevision;
       try {
         const response = await session.inner.agent.request(
           acp.methods.agent.session.setConfigOption,
@@ -887,6 +888,24 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
         if (revision === session.configRevision)
           session.response.configOptions = response.configOptions;
         await Promise.all(pendingUpdates.get(ctx.params.sessionId) ?? []);
+        // Codex exposes the same mode through both ACP interfaces, but
+        // set_config_option may confirm it without a current_mode_update.
+        // A live load (or a workdir move) must not restore the older mode.
+        const modes = session.response.modes;
+        if (
+          session.registrySlug === "codex-acp" &&
+          ctx.params.configId === "mode" &&
+          session.modeRevision === modeRevision &&
+          modes
+        ) {
+          const confirmed = session.response.configOptions?.find((item) => item.id === "mode");
+          const currentModeId = confirmed?.currentValue;
+          if (
+            typeof currentModeId === "string" &&
+            modes.availableModes.some((m) => m.id === currentModeId)
+          )
+            session.response.modes = { ...modes, currentModeId };
+        }
         return {
           ...response,
           configOptions: session.response.configOptions ?? response.configOptions,

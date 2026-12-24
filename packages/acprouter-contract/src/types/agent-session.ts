@@ -43,23 +43,25 @@ export type StartAgentSessionOutput = z.infer<typeof StartAgentSessionOutputSche
  * A base64 payload the browser attached.
  *
  * `image`/`audio` map to ACP's `ImageContent`/`AudioContent` verbatim; `file`
- * is everything else (a PDF, a spreadsheet, a Markdown note) and becomes an
- * ACP embedded `resource` block at send time. `data` is base64 for every kind
- * — including textual files — so the browser never has to guess an encoding;
- * whether a file travels to the agent as ACP text or as an ACP blob is decided
- * server-side from the payload itself.
+ * is everything else (a PDF, spreadsheet or note). The Router stages files
+ * for capable native hosts and negotiates inline content for other agents.
+ * The browser sends base64 for every kind, including text files.
  */
-export const PromptAttachmentInputSchema = z.object({
-  kind: z.enum(["image", "audio", "file"]),
-  // ~15 MB of raw bytes once base64 is decoded. A backstop, not the real
-  // limit: the composer caps files at 10 MB where it can tell the user why.
-  // This only stops a hand-rolled request from turning one prompt into an
-  // unbounded request body.
-  data: z.string().min(1).max(20_000_000),
-  mimeType: z.string().min(1),
-  /** The original filename, carried for `file` so the agent and the transcript can name it. */
-  filename: z.string().max(255).optional(),
-});
+export const PromptAttachmentInputSchema = z
+  .object({
+    kind: z.enum(["image", "audio", "file"]),
+    // ~15 MB of raw bytes once base64 is decoded. A backstop, not the real
+    // limit: the composer caps files at 10 MB where it can tell the user why.
+    // This only stops a hand-rolled request from turning one prompt into an
+    // unbounded request body.
+    data: z.string().max(20_000_000),
+    mimeType: z.string().min(1),
+    /** The original filename, carried for `file` so the agent and the transcript can name it. */
+    filename: z.string().max(255).optional(),
+  })
+  .refine((item) => item.kind === "file" || item.data.length > 0, {
+    message: "Image and audio attachments cannot be empty.",
+  });
 export type PromptAttachmentInput = z.infer<typeof PromptAttachmentInputSchema>;
 
 export const PromptAgentSessionInputSchema = z
@@ -69,7 +71,9 @@ export const PromptAgentSessionInputSchema = z
     // No longer `.min(1)`: an attachment with no caption is a valid prompt.
     // The refine below is what actually requires SOMETHING to send.
     text: z.string(),
-    attachments: z.array(PromptAttachmentInputSchema).optional(),
+    attachments: z.array(PromptAttachmentInputSchema).max(10).optional(),
+    /** Prepare a return directory even without a file upload. */
+    receiveFiles: z.boolean().optional(),
   })
   .refine((value) => value.text.trim().length > 0 || (value.attachments?.length ?? 0) > 0, {
     message: "A prompt needs text, an attachment, or both.",

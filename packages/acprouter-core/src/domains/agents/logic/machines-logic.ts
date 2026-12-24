@@ -6,7 +6,7 @@ import type {
   RedeemEnrollmentTokenInput,
   RedeemEnrollmentTokenOutput,
 } from "@acprouter/contract";
-import { and, desc, eq, gt, isNull, lt } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, lt, sql } from "drizzle-orm";
 import { generateNanoID } from "openlib/nanoid";
 import { resolveOwnerId } from "../../../context";
 import type { Database } from "../../../db";
@@ -181,20 +181,24 @@ export async function verifyMachineBridgeCredential(
  * currently offline between sessions".
  */
 export async function markMachineOnline(db: Database, machineId: string): Promise<void> {
-  const [row] = await db
-    .select({ bridgeConnectedAt: acprouterMachines.bridgeConnectedAt })
-    .from(acprouterMachines)
-    .where(eq(acprouterMachines.id, machineId))
-    .limit(1);
+  await recordMachineHandshake(db, machineId);
+}
 
-  await db
+/** Only a completed handshake advances lastSeenAt. Even same-ms redials need distinct stamps. */
+export async function recordMachineHandshake(db: Database, machineId: string) {
+  const [row] = await db
     .update(acprouterMachines)
     .set({
       status: "online",
-      lastSeenAt: new Date(),
-      bridgeConnectedAt: row?.bridgeConnectedAt ?? new Date(),
+      lastSeenAt: sql`date_trunc('milliseconds', greatest(
+        statement_timestamp() at time zone 'UTC',
+        ${acprouterMachines.lastSeenAt} + interval '1 millisecond'
+      ))`,
+      bridgeConnectedAt: sql`coalesce(${acprouterMachines.bridgeConnectedAt}, statement_timestamp() at time zone 'UTC')`,
     })
-    .where(eq(acprouterMachines.id, machineId));
+    .where(eq(acprouterMachines.id, machineId))
+    .returning();
+  return row?.lastSeenAt;
 }
 
 /**
@@ -203,10 +207,22 @@ export async function markMachineOnline(db: Database, machineId: string): Promis
  * do if the machine was deleted mid-connection.
  */
 export async function markMachineOffline(db: Database, machineId: string): Promise<void> {
-  await db
+  await recordMachineDisconnect(db, machineId);
+}
+
+/** A socket's close may only retire the handshake that opened it. */
+export async function recordMachineDisconnect(db: Database, machineId: string, handshake?: Date) {
+  const [retired] = await db
     .update(acprouterMachines)
     .set({ status: "offline" })
-    .where(eq(acprouterMachines.id, machineId));
+    .where(
+      and(
+        eq(acprouterMachines.id, machineId),
+        handshake ? eq(acprouterMachines.lastSeenAt, handshake) : undefined,
+      ),
+    )
+    .returning();
+  return !!retired;
 }
 
 /**

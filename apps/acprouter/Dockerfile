@@ -16,8 +16,7 @@ WORKDIR /app
 FROM base AS deps
 # Step 1: only lock & root manifest for maximum cache reuse
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc* ./
-# The public repo's export script includes only this workspace's dependency
-# patches. Copy them before fetch/install so next-ws waits for lazy route loading.
+# Include the next-ws patch before fetching dependencies so lazy routes can load.
 COPY patches patches
 
 # Retry transient registry downloads with limited concurrency and retained cache.

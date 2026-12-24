@@ -16,8 +16,8 @@ import {
 } from "./machine-bridge-registry";
 import {
   getMachineOwnerId,
-  markMachineOffline,
-  markMachineOnline,
+  recordMachineDisconnect,
+  recordMachineHandshake,
   verifyMachineBridgeCredential,
 } from "./machines-logic";
 import { displayNameForRegistrySlug } from "./registry-sync";
@@ -101,19 +101,19 @@ export function acceptMachineBridgeConnection(
   }
 
   const stream = streamFromWebSocket(socket);
-  const ownsInteractionSession = async (sessionId: string) => {
+  const getInteractionSession = async (sessionId: string) => {
     await authorizationReady;
-    if (getMachineBridge(machineId)?.connection !== connection) return false;
+    if (getMachineBridge(machineId)?.connection !== connection) return;
     const db = await dbPromise;
     const [row] = await db
-      .select({ id: acprouterAgentSessions.id })
+      .select({ consumerId: acprouterAgentSessions.consumerId })
       .from(acprouterAgentSessions)
       .innerJoin(acprouterAgents, eq(acprouterAgents.id, acprouterAgentSessions.agentId))
       .where(
         and(eq(acprouterAgentSessions.id, sessionId), eq(acprouterAgents.machineId, machineId)),
       )
       .limit(1);
-    return Boolean(row);
+    return row;
   };
   const connection = acp
     .client({ name: "acprouter" })
@@ -136,19 +136,23 @@ export function acceptMachineBridgeConnection(
         );
     })
     .onRequest(acp.methods.client.session.requestPermission, async (ctx) => {
-      if (!(await ownsInteractionSession(ctx.params.sessionId)))
-        return { outcome: { outcome: "cancelled" as const } };
+      const session = await getInteractionSession(ctx.params.sessionId);
+      if (!session) return { outcome: { outcome: "cancelled" as const } };
       const consumerResponse = requestConsumerSessionPermission(ctx.params, { signal: ctx.signal });
       if (consumerResponse) {
         recordConsumerPermissionRequest(dbPromise, ctx.params);
         const response = await consumerResponse.catch(() => ({
           outcome: { outcome: "cancelled" as const },
         }));
-        if (!(await ownsInteractionSession(ctx.params.sessionId)))
+        if (!(await getInteractionSession(ctx.params.sessionId)))
           return { outcome: { outcome: "cancelled" as const } };
         recordConsumerPermissionOutcome(dbPromise, ctx.params.sessionId, response);
         return response;
       }
+      // A child can keep working across a bridge reconnect. Once the prompt's
+      // consumer is gone, its approval cannot be answered on the dashboard.
+      // Waiting there would block session/load for the full permission timeout.
+      if (session.consumerId !== null) return { outcome: { outcome: "cancelled" as const } };
       // task #11: replaces the old "auto-answer allow" placeholder — the
       // exact failure mode spec §3 calls "silent auto-approval" by name.
       // Routes the real options ACP offered to whichever browser tab is
@@ -179,11 +183,11 @@ export function acceptMachineBridgeConnection(
       if (
         !("sessionId" in ctx.params) ||
         typeof ctx.params.sessionId !== "string" ||
-        !(await ownsInteractionSession(ctx.params.sessionId))
+        !(await getInteractionSession(ctx.params.sessionId))
       )
         return { action: "decline" as const };
       const response = await requestSessionElicitation(ctx.params, { signal: ctx.signal });
-      return (await ownsInteractionSession(ctx.params.sessionId))
+      return (await getInteractionSession(ctx.params.sessionId))
         ? response
         : { action: "cancel" as const };
     })
@@ -282,7 +286,16 @@ async function trackMachineBridgeConnection(
     clearTimeout(timeout);
   }
 
-  await markMachineOnline(db, machineId);
+  // Publish the machine and its reported agent together. If the DB cannot
+  // record them, close this socket so the bridge retries the handshake.
+  const handshake = await db.transaction(async (tx) => {
+    const txDb = tx as unknown as Database;
+    const stamp = await recordMachineHandshake(txDb, machineId);
+    if (!stamp) throw new Error("Machine disappeared during initialization.");
+    await reportBridgedAgentFromInitialize(txDb, machineId, ownerId, initializeResult);
+    if (connection.signal.aborted) throw new Error("Bridge closed during initialization.");
+    return stamp;
+  });
   registerMachineBridge(machineId, connection);
 
   // task #11, acceptance criterion 4 — a sustained-output prompt is the
@@ -292,18 +305,6 @@ async function trackMachineBridgeConnection(
   // stopped in `connection.closed`'s cleanup below so it doesn't outlive
   // the socket.
   const stopKeepalive = startWebSocketKeepalive(socket);
-
-  // Best-effort, never allowed to affect the connection's liveness: a
-  // malformed `_meta` (old CLI, misbehaving CLI, or a future field this
-  // build doesn't understand) or a DB hiccup here must not take down a
-  // bridge that otherwise completed a real ACP handshake.
-  await reportBridgedAgentFromInitialize(db, machineId, ownerId, initializeResult).catch(
-    (error) => {
-      console.error(
-        `[acprouter] failed to record agent state for machine=${machineId}: ${String(error)}`,
-      );
-    },
-  );
 
   connection.closed
     .catch(() => undefined)
@@ -315,13 +316,19 @@ async function trackMachineBridgeConnection(
       const superseded = getMachineBridge(machineId)?.connection !== connection;
       unregisterMachineBridge(machineId, connection);
       if (superseded) return;
-      // Best-effort: the socket is already gone, there is no one to report a
-      // DB failure to. A future poll (task #8's heartbeat, if one is added)
-      // is the backstop if this particular update is ever lost.
-      void markMachineOffline(db, machineId).catch(() => undefined);
-      // Same cascade for every agent this machine ever reported (task #10) —
-      // a card must never keep reading "connected" once its machine is gone.
-      void markAgentsDisconnected(db, machineId).catch(() => undefined);
+      // A newer handshake can commit after this check, including on another
+      // Router. Keep the machine row locked until the agent write is done.
+      void db
+        .transaction(async (tx) => {
+          const txDb = tx as unknown as Database;
+          if (await recordMachineDisconnect(txDb, machineId, handshake))
+            await markAgentsDisconnected(txDb, machineId);
+        })
+        .catch((error) => {
+          console.error(
+            `[acprouter] failed to record disconnect for machine=${machineId}: ${String(error)}`,
+          );
+        });
     });
 }
 

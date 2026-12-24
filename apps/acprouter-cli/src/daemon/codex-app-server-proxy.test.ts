@@ -59,6 +59,27 @@ async function harness(mode = "complete-first", cleanupTimeoutMs = 2000) {
 }
 
 describe("native Codex scoped cancellation proxy", () => {
+  it("leaves the default reviewer to Codex and preserves explicit thread settings", async () => {
+    const peer = await harness();
+    const base = { cwd: "/workspace", config: { features: { cwd_relative_turn_diffs: false } } };
+    const defaults = { ...base, approvalsReviewer: "auto_review" };
+    expect(await peer.call("thread/start", defaults)).toEqual(base);
+    for (const explicit of [
+      { approvalsReviewer: "user" },
+      { sandbox: "read-only" },
+      { permissions: "custom" },
+      { approvalPolicy: "never" },
+      { config: { approvals_reviewer: "auto_review" } },
+      { config: { sandbox_mode: "read-only" } },
+      { config: { default_permissions: "custom" } },
+    ]) {
+      const params = { ...defaults, ...explicit };
+      expect(await peer.call("thread/start", params)).toEqual(params);
+    }
+    expect(await peer.call("thread/resume", defaults)).toEqual(defaults);
+    expect(await peer.call("thread/settings/update", defaults)).toEqual(defaults);
+  });
+
   it.each(["complete-first", "reply-first", "failed-item", "null-process", "late-item"])(
     "stops only interrupted-turn commands and keeps the same SDK session (%s)",
     async (mode) => {

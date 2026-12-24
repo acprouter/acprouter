@@ -19,6 +19,7 @@ import {
   formatBridgeLastSeen,
   getBridgeRecoveryState,
 } from "../utils/bridge-recovery";
+import { formatVersionBadge } from "../utils/format-version-badge";
 import { AgentSessionSheet } from "./agent-session-sheet";
 import { AgentStatusIndicator } from "./agent-status-indicator";
 import { BridgeRecoveryDialog } from "./bridge-recovery-dialog";
@@ -101,7 +102,9 @@ function AgentCard({
         <div className="flex items-center gap-2">
           <CardTitle>{agent.label}</CardTitle>
           <Badge variant="secondary">{agent.kind === "bridged" ? "Local" : "Remote"}</Badge>
-          {agent.detectedVersion && <Badge variant="outline">v{agent.detectedVersion}</Badge>}
+          {agent.detectedVersion && (
+            <Badge variant="outline">{formatVersionBadge(agent.detectedVersion)}</Badge>
+          )}
         </div>
         {machine && <CardDescription>on {machine.label}</CardDescription>}
       </CardHeader>

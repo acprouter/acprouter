@@ -60,6 +60,25 @@ export function resolveCodexBackend(env: NodeJS.ProcessEnv, args: string[]) {
   );
 }
 
+// codex-acp 2.17 adds this override when the workspace has no permission
+// settings. Let Codex resolve its own reviewer (normally the user) and any
+// managed restrictions. An explicit mode goes through thread/settings/update.
+function hasAdapterReviewDefault(params: Record<string, unknown>): boolean {
+  const config = record(params.config);
+  return (
+    params.approvalsReviewer === "auto_review" &&
+    !("approvalPolicy" in params || "sandbox" in params || "permissions" in params) &&
+    !!config &&
+    ![
+      "approvals_reviewer",
+      "approval_policy",
+      "sandbox_mode",
+      "sandbox_workspace_write",
+      "default_permissions",
+    ].some((key) => key in config)
+  );
+}
+
 /**
  * Preserve native stdio while finishing only the interrupted turn's terminal processes.
  * As in Paseo, failed command items may still own running PTYs; only completed items retire them.
@@ -277,6 +296,10 @@ export function proxyCodexAppServer(
       if (failed) return;
       const message = parse(frame);
       const params = record(message?.params);
+      if (message?.method === "thread/start" && params && hasAdapterReviewDefault(params)) {
+        delete params.approvalsReviewer;
+        frame = Buffer.from(`${JSON.stringify(message)}\n`);
+      }
       const threadId = text(params?.threadId);
       const turnId = text(params?.turnId);
       if (
