@@ -1,5 +1,6 @@
 /// <reference path="../cross-spawn.d.ts" />
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,6 +51,42 @@ export function getAgentSpawnOptions(cwd: string): {
   };
 }
 
+function agentEnvironment(registrySlug: string, command: string): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  // Services may start Node by absolute path. Keep configured shims first
+  // and preserve Windows' original Path spelling in the copied environment.
+  if (command === "npx") {
+    const pathKey =
+      process.platform === "win32"
+        ? (Object.keys(env).find((key) => key.toUpperCase() === "PATH") ?? "Path")
+        : "PATH";
+    const searchPath = env[pathKey];
+    const paths = searchPath ? searchPath.split(path.delimiter) : [];
+    const fallbacks = [path.dirname(process.execPath)];
+    if (process.platform === "darwin") fallbacks.push("/opt/homebrew/bin", "/usr/local/bin");
+    // npm also needs sh to run the adapter, even if the service has no PATH.
+    if (process.platform !== "win32") fallbacks.push("/usr/bin", "/bin");
+    for (const dir of fallbacks) {
+      if (path.isAbsolute(dir) && !paths.includes(dir)) paths.push(dir);
+    }
+    env[pathKey] = paths.join(path.delimiter);
+  }
+  if (registrySlug === "codex-acp") {
+    const sourceDirectory = path.dirname(fileURLToPath(import.meta.url));
+    const packageRoot = existsSync(path.join(sourceDirectory, "../package.json"))
+      ? path.resolve(sourceDirectory, "..")
+      : path.resolve(sourceDirectory, "../..");
+    env.ACPROUTER_CODEX_REAL_PATH = process.env.CODEX_PATH ?? "";
+    env.ACPROUTER_CODEX_PROXY_NODE = process.execPath;
+    env.CODEX_PATH = path.join(
+      packageRoot,
+      "bin",
+      process.platform === "win32" ? "codex-app-server.cmd" : "codex-app-server.mjs",
+    );
+  }
+  return env;
+}
+
 export interface SpawnedAgent {
   registrySlug: string;
   spawnSpec: SpawnSpec;
@@ -85,32 +122,6 @@ export async function spawnAndInitializeAgent(
     );
   }
 
-  log(`spawning ${spawnSpec.command} ${spawnSpec.args.join(" ")} (cwd=${options.dir})`);
-  const sourceDirectory = path.dirname(fileURLToPath(import.meta.url));
-  const packageRoot = existsSync(path.join(sourceDirectory, "../package.json"))
-    ? path.resolve(sourceDirectory, "..")
-    : path.resolve(sourceDirectory, "../..");
-  const nativeEnv =
-    options.registrySlug === "codex-acp"
-      ? {
-          ...process.env,
-          ACPROUTER_CODEX_REAL_PATH: process.env.CODEX_PATH ?? "",
-          ACPROUTER_CODEX_PROXY_NODE: process.execPath,
-          CODEX_PATH: path.join(
-            packageRoot,
-            "bin",
-            process.platform === "win32" ? "codex-app-server.cmd" : "codex-app-server.mjs",
-          ),
-        }
-      : undefined;
-  const child = spawn(spawnSpec.command, spawnSpec.args, {
-    ...getAgentSpawnOptions(options.dir),
-    ...(nativeEnv ? { env: nativeEnv } : {}),
-  }) as ChildProcessWithoutNullStreams;
-  child.stderr.on("data", (chunk: Buffer) => {
-    log(`[${options.registrySlug} stderr] ${chunk.toString("utf8").trimEnd()}`);
-  });
-
   let clientApp = acp.client({ name: "acprouter-cli-bridge" });
   if (options.onSessionUpdate) {
     clientApp = clientApp.onNotification(
@@ -127,17 +138,45 @@ export async function spawnAndInitializeAgent(
   if (options.onElicitation) {
     clientApp = clientApp.onRequest("elicitation/create", options.onElicitation);
   }
-  const inner = clientApp.connect(streamFromChildProcess(child));
 
+  const spawnFailure = (error: unknown) => {
+    log(`[${options.registrySlug}] failed to spawn ${spawnSpec.command}: ${String(error)}`);
+    return acp.RequestError.internalError(
+      { registrySlug: options.registrySlug, reason: "agent_spawn_failed" },
+      "Could not start the agent. Check the executable and working directory on the bridge machine.",
+    );
+  };
+  log(`spawning ${spawnSpec.command} ${spawnSpec.args.join(" ")} (cwd=${options.dir})`);
+  let child: ChildProcessWithoutNullStreams | undefined;
+  let inner: acp.ClientConnection | undefined;
+  let launchError: acp.RequestError | undefined;
   try {
+    child = spawn(spawnSpec.command, spawnSpec.args, {
+      ...getAgentSpawnOptions(options.dir),
+      env: agentEnvironment(options.registrySlug, spawnSpec.command),
+    });
+    // Waiting for spawn catches OS errors before ACP writes to an unopened pipe.
+    await once(child, "spawn");
+    // On Windows cmd.exe can close stdout before cross-spawn reports ENOENT
+    // on exit. Keep that error even if the ACP stream has already closed.
+    child.on("error", (error) => {
+      launchError = spawnFailure(error);
+      inner?.close(launchError);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      log(`[${options.registrySlug} stderr] ${chunk.toString("utf8").trimEnd()}`);
+    });
+    inner = clientApp.connect(streamFromChildProcess(child));
     const initializeResult = await inner.agent.request(acp.methods.agent.initialize, {
       protocolVersion: acp.PROTOCOL_VERSION,
       clientCapabilities: options.onElicitation ? { elicitation: { form: {}, url: {} } } : {},
     });
     return { registrySlug: options.registrySlug, spawnSpec, child, inner, initializeResult };
   } catch (error) {
-    await terminateAgent(child, log);
+    if (child?.pid) await terminateAgent(child, log);
+    if (!inner) throw spawnFailure(error);
     inner.close(error instanceof Error ? error : new Error(String(error)));
+    if (launchError) throw launchError;
     if (error instanceof acp.RequestError) throw error;
     throw acp.RequestError.internalError(
       { registrySlug: options.registrySlug },
