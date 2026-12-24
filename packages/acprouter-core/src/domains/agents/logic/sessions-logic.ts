@@ -375,6 +375,47 @@ function hostWorkdirMeta(agent: Pick<AgentPO, "kind">, hostWorkdir: unknown) {
   return agent.kind === "bridged" && value !== undefined ? { [HOST_WORKDIR_META_KEY]: value } : {};
 }
 
+// The bridge can return arbitrary messages and data, including local paths or
+// credentials. Only expose recovery instructions chosen here to the dashboard.
+function dashboardBridgeStartError(
+  machineId: string,
+  connection: acp.ClientConnection,
+  cause: unknown,
+) {
+  if (connection.signal.aborted || getMachineBridge(machineId)?.connection !== connection) {
+    return new ORPCError("PRECONDITION_FAILED", {
+      message:
+        "The bridge disconnected while starting the session. Check acprouter logs on that computer and retry once it reconnects.",
+      cause,
+    });
+  }
+  if (!(cause instanceof acp.RequestError)) return cause;
+  if (cause.code === acp.RequestError.authRequired().code) {
+    return new ORPCError("PRECONDITION_FAILED", {
+      message: "Sign in to the agent on the connected computer, then retry.",
+      cause,
+    });
+  }
+  const data = cause.data;
+  if (
+    data &&
+    typeof data === "object" &&
+    "reason" in data &&
+    data.reason === "agent_spawn_failed"
+  ) {
+    return new ORPCError("PRECONDITION_FAILED", {
+      message:
+        "The bridge could not launch the agent. Check the working directory and executable on that computer. Run acprouter logs for details.",
+      cause,
+    });
+  }
+  return new ORPCError("BAD_GATEWAY", {
+    message:
+      "The agent could not start a session. Run acprouter logs on the connected computer for details.",
+    cause,
+  });
+}
+
 /**
  * One `session/new` per prompt-box conversation (spec §9 Phase 1 point 4) —
  * called once when the user opens the box, reused across every `prompt`
@@ -408,12 +449,11 @@ export async function startAgentSession(
 ): Promise<acp.NewSessionResponse> {
   const resolved = await resolveConnectionForNewSession(db, agentId);
   const { agent, connection } = resolved;
-  const finishSourceCreation = agent.machineId
-    ? beginMachineSessionCreation(agent.machineId, connection)
-    : undefined;
-
+  let finishSourceCreation: ReturnType<typeof beginMachineSessionCreation> | undefined;
   let response: acp.NewSessionResponse;
   try {
+    if (agent.machineId)
+      finishSourceCreation = beginMachineSessionCreation(agent.machineId, connection);
     response = await connection.agent.request(acp.methods.agent.session.new, {
       cwd: agent.cwd ?? "/",
       mcpServers: [],
@@ -422,6 +462,10 @@ export async function startAgentSession(
   } catch (error) {
     finishSourceCreation?.();
     resolved.onSessionCreateFailed(error);
+    // External ACP consumers rely on the original protocol error codes.
+    if (agent.machineId && !options.consumerId) {
+      throw dashboardBridgeStartError(agent.machineId, connection, error);
+    }
     throw error;
   }
   resolved.onSessionCreated(response);

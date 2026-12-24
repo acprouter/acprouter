@@ -2,6 +2,7 @@ import { rmSync } from "node:fs";
 import path from "node:path";
 import type { BridgeInitializeMeta } from "@acprouter/contract";
 import * as acp from "@agentclientprotocol/sdk";
+import { RPCHandler } from "@orpc/server/fetch";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
@@ -13,6 +14,7 @@ import {
   acprouterAgents,
   acprouterMachines,
 } from "../../../db/schema";
+import { agentsRouter } from "../router";
 import { streamFromWebSocket } from "./acp-ws-stream";
 import { listAgents, removeAgent } from "./agents-logic";
 import { acceptMachineBridgeConnection } from "./machine-bridge-connection";
@@ -151,6 +153,77 @@ describe("sessions-logic persistence (task #12)", () => {
       .where(eq(acprouterAgentSessions.id, sessionId));
     return row?.status;
   }
+
+  it.each([
+    ["spawn", 412, /working directory/i],
+    ["disconnect", 412, /disconnected/i],
+    ["auth", 412, /sign in/i],
+    ["rejected", 502, /acprouter logs/i],
+  ] as const)(
+    "dashboard session start handles a bridge %s failure",
+    async (failure, status, hint) => {
+      const machineId = await createMachine();
+      const meta = {
+        registrySlug: "codex-acp",
+        cwd: "/private/work",
+        detectedVersion: null,
+        authState: "ok",
+        authDetail: null,
+      } as const;
+      let attempts = 0;
+      const { cliSocket } = await connectFakeMachine(
+        machineId,
+        buildFakeCli(meta, {
+          onSessionNew: async () => {
+            if (++attempts > 1) return;
+            if (failure === "disconnect") {
+              cliSocket.terminate();
+              return;
+            }
+            if (failure === "auth") throw acp.RequestError.authRequired({ token: "private" });
+            throw acp.RequestError.internalError(
+              { reason: failure === "spawn" ? "agent_spawn_failed" : "other", token: "private" },
+              "Could not open /private/work",
+            );
+          },
+        }),
+      );
+      try {
+        await waitFor(async () => (await listAgents(db)).some((a) => a.machineId === machineId));
+        const agent = (await listAgents(db)).find((a) => a.machineId === machineId);
+        const handler = new RPCHandler({ agents: agentsRouter });
+        const start = async () => {
+          const serverOrigin = "http://localhost";
+          const request = new Request(`${serverOrigin}/api/rpc/agents/sessions/start`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ json: { agentId: agent?.id } }),
+          });
+          const result = await handler.handle(request, {
+            prefix: "/api/rpc",
+            context: { db, serverOrigin },
+          });
+          if (!result.matched) throw new Error("session start route not found");
+          return result.response;
+        };
+        const failed = await start();
+        expect(failed.status).toBe(status);
+        const body = await failed.json();
+        expect(body.json.message).toMatch(hint);
+        expect(JSON.stringify(body)).not.toContain("private");
+        expect(attempts).toBe(1);
+        expect(await db.select().from(acprouterAgentSessions)).toHaveLength(0);
+        if (failure !== "disconnect") {
+          const retry = await start();
+          expect(retry.status).toBe(200);
+          expect(await retry.json()).toEqual({ json: { sessionId: "sess_fake_1" } });
+          expect(attempts).toBe(2);
+        }
+      } finally {
+        cliSocket.close();
+      }
+    },
+  );
 
   it("a real prompt turn persists its events in seq order, transitions active -> idle, and history read-back matches exactly what the browser's generator yielded", async () => {
     const machineId = await createMachine();
