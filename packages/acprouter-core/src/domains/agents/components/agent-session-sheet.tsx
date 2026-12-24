@@ -2,8 +2,11 @@
 
 import { AcpComposer } from "@acp-ui/web/composer";
 import { AcpSessionMeta } from "@acp-ui/web/session-meta";
-import { AcpConversation } from "@acp-ui/web/transcript";
+import { AcpConversation, AcpMessageView, type AcpMessageViewProps } from "@acp-ui/web/transcript";
+import { normalizeChannelFileLinks } from "@acprouter/contract";
+import { Response } from "kui/ai-elements/response";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "kui/sheet";
+import { DownloadIcon } from "lucide-react";
 import { useAgentSession } from "../hooks/use-agent-session";
 
 interface AgentSessionSheetProps {
@@ -72,6 +75,50 @@ export function AgentSessionSheet({
   );
 }
 
+// The transcript joins adjacent text fragments before calling Markdown, so
+// even a file marker split across native deltas is displayed as a single name.
+function ReplyMarkdown({ children }: { children: string }) {
+  return (
+    <Response>
+      {normalizeChannelFileLinks(children).replace(/\[send:([^\]\r\n]+)\]/g, "$1")}
+    </Response>
+  );
+}
+
+/** Returned bytes live only in this view. Offer a download with a fixed,
+ * inert MIME type and keep the agent's transfer syntax out of the reply. */
+function DashboardMessage(props: AcpMessageViewProps) {
+  const { block } = props;
+  if (block.role !== "agent" || block.variant !== "message") return <AcpMessageView {...props} />;
+  return (
+    <AcpMessageView
+      {...props}
+      Markdown={ReplyMarkdown}
+      renderAttachment={(file) => {
+        if (
+          file.kind !== "file" ||
+          file.mimeType !== "application/octet-stream" ||
+          !file.resource?.resource.uri.startsWith("attachment:///")
+        )
+          return undefined;
+        return (
+          <div className="my-2 flex flex-col items-start gap-1 rounded-md border bg-muted/20 p-3">
+            <a
+              className="flex items-center gap-2 break-all font-medium text-sm underline underline-offset-4"
+              download={file.filename}
+              href={`data:application/octet-stream;base64,${file.data}`}
+            >
+              <DownloadIcon aria-hidden="true" className="size-4 shrink-0" />
+              Download {file.filename}
+            </a>
+            <span className="text-muted-foreground text-xs">Save before closing this chat.</span>
+          </div>
+        );
+      }}
+    />
+  );
+}
+
 function AgentSessionBody({
   agentId,
   adoptedSessionId,
@@ -90,6 +137,7 @@ function AgentSessionBody({
     title,
     usage,
     sendPrompt,
+    receiveFilesRef,
     answerPermission,
     cancel,
   } = useAgentSession(agentId, adoptedSessionId, onAdopted);
@@ -105,6 +153,7 @@ function AgentSessionBody({
         ) : (
           <AcpConversation
             blocks={blocks}
+            slots={{ Message: DashboardMessage }}
             streaming={sending}
             onAnswerPermission={answerPermission}
             emptyTitle="Send a prompt to start."
@@ -116,6 +165,18 @@ function AgentSessionBody({
       <AcpComposer
         disabled={disabled}
         onSend={(text, attachments) => void sendPrompt(text, attachments)}
+        footerControls={
+          <label className="flex items-center gap-1.5 text-muted-foreground text-xs">
+            <input
+              type="checkbox"
+              disabled={disabled}
+              onChange={(event) => {
+                receiveFilesRef.current = event.currentTarget.checked;
+              }}
+            />
+            Receive files without uploading
+          </label>
+        }
         onStop={cancel}
         placeholder={ended ? "This session has ended." : "Type a message…"}
         sending={sending}

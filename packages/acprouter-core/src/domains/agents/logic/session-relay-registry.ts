@@ -2,6 +2,7 @@ import type { AgentSessionStreamEventVO } from "@acprouter/contract";
 import type * as acp from "@agentclientprotocol/sdk";
 import { ORPCError } from "@orpc/server";
 import type { Database } from "../../../db";
+import { DASHBOARD_FILE_HEADER } from "./session-channel-files-registry";
 import { observeSessionConfigurationUpdate } from "./session-config-registry";
 import { appendSessionEvent, getSessionEventMaxSeq } from "./session-events-logic";
 import { markSessionFailed, markSessionIdle } from "./session-status-logic";
@@ -304,6 +305,17 @@ export function emitSessionUpdate(
     return;
   }
   if (getHistoryReplays().has(sessionId)) return;
+  // Codex derives the session title from the full prompt. Keep private file
+  // instructions out of both the live title and replayed conversation.
+  if (
+    update.sessionUpdate === "session_info_update" &&
+    update.title?.includes(DASHBOARD_FILE_HEADER)
+  ) {
+    update = {
+      ...update,
+      title: update.title.split(DASHBOARD_FILE_HEADER)[0].trim() || "File transfer",
+    };
+  }
   observeSessionConfigurationUpdate(sessionId, update);
   const event: SessionStreamEvent = { type: "session_update", update };
   getRegistry().get(sessionId)?.queue?.push(event);

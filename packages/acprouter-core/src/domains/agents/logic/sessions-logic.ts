@@ -4,7 +4,7 @@ import {
   type AnswerAgentSessionPermissionOutput,
   type ChannelFilesPromptBinding,
   HOST_WORKDIR_META_KEY,
-  type PromptAttachmentInput,
+  type PromptAgentSessionInput,
   parseBridgeSessionMeta,
   readHostWorkdirMeta,
 } from "@acprouter/contract";
@@ -20,6 +20,7 @@ import { acprouterAgents } from "../schema/agents";
 import { streamFromWebSocket } from "./acp-ws-stream";
 import { getAgentById } from "./agents-logic";
 import { validateConsumerPrompt } from "./consumer-prompt-content";
+import { withDashboardFiles } from "./dashboard-files";
 import {
   beginMachineSessionCreation,
   getMachineBridge,
@@ -82,13 +83,13 @@ interface ResolvedAgentConnection {
 
 type GlobalWithSessionOperations = typeof globalThis & {
   __acprouterSessionOperations?: Map<string, "prompt" | "load" | "config">;
-  __acprouterCancelledLoads?: Set<string>;
+  __acprouterCancelledOperations?: Set<string>;
 };
 
-function getCancelledLoads(): Set<string> {
+function getCancelledOperations(): Set<string> {
   const g = globalThis as GlobalWithSessionOperations;
-  g.__acprouterCancelledLoads ??= new Set();
-  return g.__acprouterCancelledLoads;
+  g.__acprouterCancelledOperations ??= new Set();
+  return g.__acprouterCancelledOperations;
 }
 
 /** Loading must not suppress updates from an in-flight turn or replace its watcher. */
@@ -109,17 +110,25 @@ function beginSessionOperation(
     });
   }
   operations.set(sessionId, operation);
-  return () => operations.delete(sessionId);
+  return () => {
+    getCancelledOperations().delete(sessionId);
+    operations.delete(sessionId);
+  };
 }
 
 async function requireOwnedSession(
   db: Database,
   input: { agentId: string; sessionId: string },
   allowEnded = false,
+  dashboardOnly = false,
 ): Promise<AgentPO> {
   const agent = await getAgentById(db, input.agentId);
   const [session] = await db
-    .select({ agentId: acprouterAgentSessions.agentId, status: acprouterAgentSessions.status })
+    .select({
+      agentId: acprouterAgentSessions.agentId,
+      status: acprouterAgentSessions.status,
+      consumerId: acprouterAgentSessions.consumerId,
+    })
     .from(acprouterAgentSessions)
     .where(eq(acprouterAgentSessions.id, input.sessionId))
     .limit(1);
@@ -127,6 +136,7 @@ async function requireOwnedSession(
     !agent ||
     !session ||
     session.agentId !== agent.id ||
+    (dashboardOnly && session.consumerId != null) ||
     (!allowEnded && session.status === "ended")
   ) {
     throw new ORPCError("NOT_FOUND", { message: "Session is unavailable for this agent." });
@@ -529,7 +539,7 @@ export async function loadAgentSession(
     async function checkStillUsable(): Promise<void> {
       try {
         await requireOwnedSession(db, input);
-        if (getCancelledLoads().has(input.sessionId)) {
+        if (getCancelledOperations().has(input.sessionId)) {
           throw new ORPCError("PRECONDITION_FAILED", {
             message: "Session restore was cancelled. Reopen the saved session before continuing.",
           });
@@ -629,7 +639,6 @@ export async function loadAgentSession(
       stopSuppression();
     }
   } finally {
-    getCancelledLoads().delete(input.sessionId);
     finish();
   }
 }
@@ -737,13 +746,12 @@ export async function setAgentSessionConfiguration(
   }
 }
 
-/**
- * ACP's `PromptRequest.prompt` is a `ContentBlock[]`, not a bare string — a
- * text block first (possibly empty, when the user sent only attachments;
- * `PromptAgentSessionInputSchema`'s refine already guarantees at least one of
- * text/attachments is real), then one image/audio block per attachment, in
- * the order the browser attached them.
- */
+type SessionPrompt = PromptAgentSessionInput & {
+  /** Consumer ACP content is already ordered and has its own transfer lifecycle. */
+  prompt?: readonly acp.ContentBlock[];
+  channelFiles?: ChannelFilesPromptBinding;
+};
+
 /**
  * The streaming leg (task #11, acceptance criterion 1): sends a real
  * `session/prompt` to the machine's spawned agent through the live bridge
@@ -767,24 +775,52 @@ export async function setAgentSessionConfiguration(
  */
 export async function* promptAgentSession(
   db: Database,
-  input: {
-    agentId: string;
-    sessionId: string;
-    text: string;
-    attachments?: PromptAttachmentInput[];
-    /** Consumer ACP content, kept in its original order after session negotiation. */
-    prompt?: readonly acp.ContentBlock[];
-    /** Router/CLI file-transfer fence; never passed to the wrapped native adapter. */
-    channelFiles?: ChannelFilesPromptBinding;
-  },
+  input: SessionPrompt,
 ): AsyncGenerator<AgentSessionStreamEventVO, void, void> {
-  await requireOwnedSession(db, input);
+  const dashboard = !input.prompt && !input.channelFiles;
+  await requireOwnedSession(db, input, false, dashboard);
   const { agent, connection } = await resolveConnectionForExistingSession(
     db,
     input.agentId,
     input.sessionId,
   );
 
+  const capability = getSessionChannelFiles(input.sessionId, connection);
+  if ((input.channelFiles || (dashboard && input.receiveFiles)) && !capability)
+    throw new ORPCError("PRECONDITION_FAILED", {
+      message: "CHANNEL_FILES_UNSUPPORTED: this native session has no current file bridge.",
+    });
+
+  // Reserve the session before staging. Keep it busy until both the native
+  // request and the live export stream settle, including after a tab closes.
+  const finish = beginSessionOperation(input.sessionId, "prompt");
+  let pending: Promise<void> | undefined;
+  const run = (prepared: SessionPrompt) =>
+    dispatchPrompt(db, prepared, { agent, connection }, (request) => {
+      pending = request;
+    });
+  try {
+    if (
+      dashboard &&
+      capability &&
+      (input.receiveFiles || input.attachments?.some((item) => item.kind === "file"))
+    ) {
+      yield* withDashboardFiles(db, input, capability, run);
+    } else {
+      yield* run(input);
+    }
+  } finally {
+    if (pending) void pending.finally(finish);
+    else finish();
+  }
+}
+
+async function* dispatchPrompt(
+  db: Database,
+  input: SessionPrompt,
+  { agent, connection }: ResolvedAgentConnection,
+  track: (request: Promise<void>) => void,
+): AsyncGenerator<AgentSessionStreamEventVO, void, void> {
   // Negotiated, never assumed: ACP makes `image`, `audio` and
   // `embeddedContext` opt-in capabilities an agent must advertise, so an
   // attachment can be valid and still be unsendable to THIS one.
@@ -805,16 +841,10 @@ export async function* promptAgentSession(
   const { prompt, notes } = input.prompt
     ? { prompt: validateConsumerPrompt(input.prompt, promptCapabilities), notes: [] }
     : buildPromptContent(input.text, input.attachments, promptCapabilities);
-  if (input.channelFiles && !getSessionChannelFiles(input.sessionId, connection))
-    throw new ORPCError("PRECONDITION_FAILED", {
-      message: "CHANNEL_FILES_UNSUPPORTED: this native session has no current file bridge.",
-    });
-  const finish = beginSessionOperation(input.sessionId, "prompt");
-  try {
-    await requireOwnedSession(db, input);
-  } catch (error) {
-    finish();
-    throw error;
+  await requireOwnedSession(db, input);
+  if (getCancelledOperations().has(input.sessionId)) {
+    yield { type: "turn_ended", stopReason: "cancelled" };
+    return;
   }
 
   // Best-effort, fire-and-forget (task #12): re-arms `"active"` for a
@@ -828,7 +858,7 @@ export async function* promptAgentSession(
 
   const events = watchSession(input.sessionId);
 
-  void connection.agent
+  const request = connection.agent
     .request(acp.methods.agent.session.prompt, {
       sessionId: input.sessionId,
       prompt,
@@ -848,20 +878,21 @@ export async function* promptAgentSession(
       // criterion 12's "stated reason," not just criterion 12's timeout path).
       emitSessionTerminal(Promise.resolve(db), input.sessionId, {
         type: "session_ended",
-        reason: `The prompt failed: ${error instanceof Error ? error.message : String(error)}`,
+        reason: input.channelFiles
+          ? "The host could not complete the file transfer prompt."
+          : `The prompt failed: ${error instanceof Error ? error.message : String(error)}`,
       });
-    })
-    .finally(finish);
+    });
+  track(request);
 
   // After the request is in flight, so the `watchSession` → prompt-request
   // pairing above stays in one synchronous tick (a `yield` suspends this
   // generator until the consumer pulls, which before that pairing would
   // delay the request itself and lose the start of the reply).
-  for (const note of notes) {
-    yield { type: "note", text: note };
-  }
-
   try {
+    for (const note of notes) {
+      yield { type: "note", text: note };
+    }
     for await (const event of events) {
       yield toStreamEventVO(event);
     }
@@ -871,6 +902,9 @@ export async function* promptAgentSession(
     // `return()`, e.g. the tab closed) — either way, nothing should still be
     // routing session/update chunks to a consumer that's gone.
     stopWatchingSession(input.sessionId);
+    // A dashboard transfer owns the staged files until the native prompt settles.
+    // Closing its iterator early must not delete inputs a tool is still reading.
+    if (input.channelFiles && !input.prompt) await request;
     // Live chunks remain nonblocking; completion is the durable boundary
     // that a subsequent session/load (and a drained stream) can rely on.
     await flushSessionEvents(input.sessionId);
@@ -996,9 +1030,11 @@ export async function cancelAgentTurn(
 ): Promise<{ ok: boolean }> {
   try {
     await requireOwnedSession(db, input);
-    if (getSessionOperations().get(input.sessionId) === "load") {
-      getCancelledLoads().add(input.sessionId);
-      return { ok: true };
+    const operation = getSessionOperations().get(input.sessionId);
+    if (operation === "load" || operation === "prompt") {
+      // A cancel during file preparation must also stop the later dispatch.
+      getCancelledOperations().add(input.sessionId);
+      if (operation === "load") return { ok: true };
     }
     const { connection } = await resolveConnectionForExistingSession(
       db,

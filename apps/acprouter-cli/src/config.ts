@@ -24,8 +24,7 @@ export const HEARTBEAT_STALE_MS = HEARTBEAT_INTERVAL_MS * 3;
  * `bridge.log` used to grow without bound for as long as a bridge stayed
  * connected (`runner.ts` appends a line per reconnect/log event, and a
  * long-lived daemon reconnecting under a flaky network can log for months).
- * Same numeric thresholds `apps/buda-connector/src/logger.ts` uses — no
- * reason to pick different ones.
+ * Use the same rotation limits as Buda Connector.
  */
 export const LOG_MAX_BYTES = 2 * 1024 * 1024;
 export const LOG_BACKUP_COUNT = 2;

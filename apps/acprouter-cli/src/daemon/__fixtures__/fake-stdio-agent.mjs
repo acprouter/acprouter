@@ -24,6 +24,7 @@ let turns = 0;
 let policy = "default";
 let mode = "default";
 const policies = process.argv.includes("--policies");
+const policyId = process.argv.includes("--codex-mode") ? "mode" : "permission_mode";
 function save() {
   writeFileSync(statePath, JSON.stringify({ sessionId, turns, policy, mode }));
 }
@@ -31,7 +32,7 @@ function configOptions() {
   return policies
     ? [
         {
-          id: "permission_mode",
+          id: policyId,
           name: "Permission mode",
           category: "mode",
           type: "select",
@@ -210,8 +211,7 @@ rl.on("line", async (line) => {
       !policies ||
       message.params.sessionId !== sessionId ||
       !["default", "full"].includes(value) ||
-      (message.method === "session/set_config_option" &&
-        message.params.configId !== "permission_mode")
+      (message.method === "session/set_config_option" && message.params.configId !== policyId)
     ) {
       send({
         jsonrpc: "2.0",

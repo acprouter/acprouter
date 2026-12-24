@@ -62,6 +62,19 @@ card in the dashboard goes green once it's connected, showing the detected versi
 *Buda* agents (already ACP-native over WebSocket) skip the CLI entirely — the Add dialog just takes an
 endpoint and an API key.
 
+### Exchange files in an Agent session
+
+Select **Open** on a connected Claude Code or Codex card. Use **+ → Upload files** to attach a
+document or archive and ask the agent to return a file. To request a file without attaching a
+document, check **Receive files without uploading** for that message. Save the result with
+**Download** before closing the dialog. The Router keeps the conversation history without the
+download payload.
+
+Native file transfer requires a bridge that advertises the file capability. The current CLI
+supports this on Linux with `/proc/self/fd`. The dialog accepts up to 10 files at 10 MiB each,
+subject to a 50 MiB combined bridge limit. Images and audio use the agent's inline capabilities.
+See the [CLI file protocol](./apps/acprouter-cli/CHANNEL_FILES.md) for host retention and limits.
+
 ### Optional command-line installation
 
 The dashboard command works without a separate install. To use `acprouter` from any directory,

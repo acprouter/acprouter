@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -136,11 +136,89 @@ describe("consumer → Router → CLI bridge session recovery", () => {
     });
     const initialized = await client.agent.request(acp.methods.agent.initialize, {
       protocolVersion: acp.PROTOCOL_VERSION,
-      clientCapabilities: {},
+      clientCapabilities: { _meta: { acprouter: { resumeWithoutReplay: 1 } } },
     });
     expect(initialized.agentCapabilities?.loadSession).toBe(true);
     return { socket, client, messages, permissions: () => permissions };
   };
+
+  it("recovers a prompt interrupted before a permission request without replaying it", async () => {
+    const dir = mkdtempSync(path.join(scratch, "mid-turn-"));
+    const audit = () => readFileSync(path.join(dir, ".fake-stdio-events.jsonl"), "utf8");
+    const bridge = createBridgeAgentApp({
+      dir,
+      registrySlug: "codex-acp",
+      authStatus: { state: "ok" },
+      resolveDistribution: () => ({
+        command: process.execPath,
+        args: [FIXTURE, "--unique-sessions", "--policies"],
+      }),
+      log: () => {},
+    });
+    bridges.push(bridge);
+    const enrollment = await mintEnrollmentToken(db, {}, "http://localhost");
+    const { machineId } = await redeemEnrollmentToken(db, { token: enrollment.token });
+    const first = await connectBridge(machineId, bridge);
+    const currentAgent = async () => (await listAgents(db)).find((a) => a.machineId === machineId);
+    await waitUntil(async () => (await currentAgent())?.status === "connected");
+    const agent = await currentAgent();
+    if (!agent) throw new Error("Agent was not registered");
+    const credential = await mintConsumerApiKey(db, agent.id, "recovery", "http://localhost");
+    const consumer = await connectConsumer(agent.id, credential.rawKey);
+    const { sessionId } = await consumer.client.agent.request(acp.methods.agent.session.new, {
+      cwd: "/agent",
+      mcpServers: [],
+    });
+    const interrupted = expect(
+      consumer.client.agent.request(acp.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "wait-for-reconnect" }],
+      }),
+    ).rejects.toThrow();
+    await waitUntil(() => audit().includes("wait-for-reconnect"));
+    first.terminate();
+    await interrupted;
+    consumer.socket.terminate();
+    await waitUntil(async () => (await currentAgent())?.status === "disconnected");
+
+    const second = await connectBridge(machineId, bridge);
+    await waitUntil(async () => (await currentAgent())?.status === "connected");
+    expect((await currentAgent())?.id).toBe(agent.id);
+    const resumed = await connectConsumer(agent.id, credential.rawKey);
+    const load = () =>
+      resumed.client.agent.request(acp.methods.agent.session.load, {
+        sessionId,
+        cwd: "/agent",
+        mcpServers: [],
+        _meta: { acprouter: { replayHistory: false } },
+      });
+    // The CLI still has the original prompt. Its next permission request no
+    // longer has an owning consumer, so it cannot wait on a dashboard answer.
+    await expect(load()).rejects.toThrow();
+    const outcomes: unknown[] = [];
+    second.on("message", (frame) => {
+      const { result } = JSON.parse(frame.toString());
+      if (result?.outcome) outcomes.push(result.outcome);
+    });
+    writeFileSync(path.join(dir, ".fake-stdio-release"), "");
+    await expect
+      .poll(() => load().catch(() => null), { timeout: 8000, interval: 50 })
+      .toMatchObject({ _meta: { acprouter: { replayHistory: false } } });
+    expect(outcomes).toEqual([{ outcome: "cancelled" }]);
+    expect(resumed.messages).toEqual([]);
+    expect(resumed.permissions()).toBe(0);
+    expect(audit().match(/"method":"session\/prompt"/g)).toHaveLength(1);
+    await resumed.client.agent.request(acp.methods.agent.session.prompt, {
+      sessionId,
+      prompt: [{ type: "text", text: "continue" }],
+    });
+    expect(resumed.messages).toEqual(["PONG"]);
+    expect(resumed.permissions()).toBe(1);
+    expect(audit().match(/"method":"session\/new"/g)).toHaveLength(1);
+    expect(audit().match(/"method":"session\/prompt"/g)).toHaveLength(2);
+    second.terminate();
+    resumed.socket.terminate();
+  });
 
   it("continues one conversation after consumer reconnect, bridge reconnect and bridge restart", async () => {
     const logs: string[] = [];

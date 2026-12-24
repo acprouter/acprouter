@@ -22,8 +22,7 @@ interface DbState {
 // Stored on `globalThis`, not a module-level `const` — Next.js dev mode
 // (Turbopack's on-demand, per-route lazy compilation) can re-evaluate a
 // route handler's module graph independently per importer, which would
-// otherwise silently mint a second db instance. Same reasoning as
-// busabase-core's db client and busabase-cloud's tunnel relay hub.
+// otherwise silently mint a second db instance.
 type GlobalWithDbState = typeof globalThis & { __acprouterCoreDbState?: DbState };
 
 function getDbState(): DbState {

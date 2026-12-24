@@ -26,6 +26,7 @@ import { acceptMachineBridgeConnection } from "./machine-bridge-connection";
 import { getMachineBridge } from "./machine-bridge-registry";
 import { mintEnrollmentToken, redeemEnrollmentToken } from "./machines-logic";
 import { listSessionEvents } from "./session-events-logic";
+import { promptAgentSession, startAgentSession } from "./sessions-logic";
 
 const FIXTURE = fileURLToPath(
   new URL(
@@ -213,6 +214,14 @@ describe.skipIf(!supportsChannelFiles())("consumer → Router → CLI channel fi
     expect(ChannelFilesCapabilitySchema.parse(created._meta?.channelFiles)).toEqual(
       CHANNEL_FILE_LIMITS,
     );
+    await expect(
+      promptAgentSession(db, {
+        agentId: agent.id,
+        sessionId: created.sessionId,
+        text: "wrong surface",
+        receiveFiles: true,
+      }).next(),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
     const bytes = randomBytes(CHANNEL_FILE_LIMITS.chunkBytes + 91);
     const params = {
       sessionId: created.sessionId,
@@ -389,6 +398,64 @@ describe.skipIf(!supportsChannelFiles())("consumer → Router → CLI channel fi
       (await readFile(path.join(scratch, ".file-agent-events.jsonl"), "utf8")).trim().split("\n"),
     ).toHaveLength(2);
     bridgeSocket.terminate();
+  });
+
+  it("downloads a dashboard upload and a follow-up export without journaling the payload", async () => {
+    const machine = await newMachine();
+    const bridge = createBridgeAgentApp({
+      dir: scratch,
+      registrySlug: "claude-acp",
+      authStatus: { state: "ok" },
+      resolveDistribution: () => ({ command: process.execPath, args: [FIXTURE] }),
+    });
+    bridges.push(bridge);
+    await connectBridge(machine.machineId, bridge.app);
+    const findAgent = async () =>
+      (await listAgents(db)).find((item) => item.machineId === machine.machineId);
+    await expect.poll(findAgent, { timeout: 8000 }).toBeDefined();
+    const agent = await findAgent();
+    if (!agent) throw new Error("Missing dashboard Agent");
+    const { sessionId } = await startAgentSession(db, agent.id);
+    const bytes = randomBytes(CHANNEL_FILE_LIMITS.chunkBytes + 5);
+    const base = { agentId: agent.id, sessionId, text: "DASHBOARD_FILES_TEST" };
+    for (const upload of [true, false]) {
+      const events = await Array.fromAsync(
+        promptAgentSession(db, {
+          ...base,
+          ...(upload
+            ? {
+                attachments: [
+                  {
+                    kind: "file" as const,
+                    filename: "order.bin",
+                    mimeType: "application/octet-stream",
+                    data: bytes.toString("base64"),
+                  },
+                ],
+              }
+            : { receiveFiles: true }),
+        }),
+      );
+      expect(events.at(-2)).toMatchObject({
+        type: "session_update",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "resource",
+            resource: {
+              uri: "attachment:///copy.bin",
+              blob: (upload ? bytes : Buffer.from("export")).toString("base64"),
+            },
+          },
+        },
+      });
+      expect(events.at(-1)).toMatchObject({ type: "turn_ended", stopReason: "end_turn" });
+    }
+    const history = JSON.stringify(await listSessionEvents(db, sessionId));
+    expect(history).toContain("DASHBOARD_FILES_TEST");
+    expect(history).not.toContain(".buda-channel-files");
+    expect(history).not.toContain(bytes.toString("base64"));
+    expect(history).not.toContain("attachment:///copy.bin");
   });
 
   it("preserves text with an older CLI and refuses general files without inventing a capability", async () => {

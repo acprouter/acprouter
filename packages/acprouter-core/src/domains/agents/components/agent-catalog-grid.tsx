@@ -5,6 +5,7 @@ import { Badge } from "kui/badge";
 import { Button } from "kui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "kui/card";
 import { useState } from "react";
+import { formatVersionBadge } from "../utils/format-version-badge";
 import type { SessionLease } from "../utils/session-lease";
 import { AddAgentDialog } from "./add-agent-dialog";
 import { AddBudaOAuthDialog } from "./add-buda-oauth-dialog";
@@ -106,7 +107,9 @@ export function AgentCatalogGrid({
               <div className="flex items-center gap-2">
                 <CardTitle>{entry.name}</CardTitle>
                 <Badge variant="secondary">{entry.kind === "bridged" ? "Local" : "Remote"}</Badge>
-                {entry.version && <Badge variant="outline">v{entry.version}</Badge>}
+                {entry.version && (
+                  <Badge variant="outline">{formatVersionBadge(entry.version)}</Badge>
+                )}
               </div>
               <CardDescription>{entry.description}</CardDescription>
             </CardHeader>

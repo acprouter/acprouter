@@ -1,6 +1,8 @@
 import { type ChannelFilesCapability, ChannelFilesCapabilitySchema } from "@acprouter/contract";
 import type { ClientConnection } from "@agentclientprotocol/sdk";
 
+export const DASHBOARD_FILE_HEADER = "Trusted ACP Router file instructions for this turn:";
+
 interface SessionChannelFiles {
   connection: ClientConnection;
   capability: ChannelFilesCapability;

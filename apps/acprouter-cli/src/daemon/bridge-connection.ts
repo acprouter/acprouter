@@ -27,9 +27,7 @@ const RECONNECT_JITTER = 0.2;
 
 /**
  * Pure delay math, factored out of `scheduleReconnect` so it's directly unit
- * testable without spinning up a real WebSocket — same split
- * `apps/buda-connector/src/relay.ts`'s `getConnectorRelayReconnectBaseDelay`
- * makes, for the same reason.
+ * testable without spinning up a real WebSocket.
  */
 export function computeReconnectDelay(hadOpenConnection: boolean, backoffMs: number): number {
   const base = hadOpenConnection ? FAST_RECONNECT_MS : backoffMs;

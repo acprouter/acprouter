@@ -17,6 +17,7 @@ import type { AcprouterAgentsClient } from "../client";
  */
 export interface AgentSessionPortDeps {
   orpc: AcprouterAgentsClient;
+  receiveFilesRef?: { current: boolean };
   agentId: string;
   adoptedSessionId?: string | null;
   /** Mirrors `lastSessionByAgent` in `use-agent-session.ts` — module-level there, injected here for testability. */
@@ -169,10 +170,15 @@ export function createAgentSessionPort(deps: AgentSessionPortDeps): AcpSessionPo
     },
 
     prompt: async (sessionId, text, attachments) => {
+      // The composer resets its form before dispatch. Consume the checkbox
+      // once so an unchecked follow-up never starts a hidden transfer.
+      const receiveFiles = deps.receiveFilesRef?.current;
+      if (deps.receiveFilesRef) deps.receiveFilesRef.current = false;
       const iterator = await orpc.agents.sessions.prompt({
         agentId,
         sessionId,
         text,
+        ...(receiveFiles ? { receiveFiles: true } : {}),
         ...(attachments && attachments.length > 0 ? { attachments: [...attachments] } : {}),
       });
       activeIteratorRef.current = iterator;

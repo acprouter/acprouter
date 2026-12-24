@@ -12,7 +12,7 @@ describe("resolveAgentDistribution", () => {
   it("resolves codex-acp to its pinned npx package", () => {
     expect(resolveAgentDistribution("codex-acp")).toEqual({
       command: "npx",
-      args: ["-y", "@agentclientprotocol/codex-acp@1.2.0"],
+      args: ["-y", "@agentclientprotocol/codex-acp@2.17.0"],
     });
   });
 

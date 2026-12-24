@@ -114,17 +114,45 @@ describe("createBridgeAgentApp", () => {
     return { command: process.execPath, args: [FIXTURE_PATH] };
   }
 
-  function policyBridge(flags: string[] = []) {
+  function policyBridge(flags: string[] = [], registrySlug = FAKE_SLUG) {
     dir = mkdtempSync(join(tmpdir(), "acprouter-bridge-policy-test-"));
     return createBridgeAgentApp({
       dir,
-      registrySlug: FAKE_SLUG,
+      registrySlug,
       resolveDistribution: (slug) =>
-        slug === FAKE_SLUG
+        slug === registrySlug
           ? { command: process.execPath, args: [FIXTURE_PATH, "--policies", ...flags] }
           : null,
     });
   }
+
+  it("keeps Codex's legacy mode aligned with the confirmed config after a live load", async () => {
+    const bridge = policyBridge(["--codex-mode"], "codex-acp");
+    const connection = connectRouter(bridge);
+    try {
+      await connection.router.agent.request(acp.methods.agent.initialize, initialize);
+      const { sessionId } = await connection.router.agent.request(acp.methods.agent.session.new, {
+        cwd: "/",
+        mcpServers: [],
+      });
+      await connection.router.agent.request(acp.methods.agent.session.setConfigOption, {
+        sessionId,
+        configId: "mode",
+        value: "full",
+      });
+      const loaded = await connection.router.agent.request(acp.methods.agent.session.load, {
+        sessionId,
+        cwd: "/",
+        mcpServers: [],
+      });
+      expect(loaded.configOptions?.[0]?.currentValue).toBe("full");
+      expect(loaded.modes?.currentModeId).toBe("full");
+    } finally {
+      await bridge.disposeAllSessions();
+      connection.outer.close();
+      connection.router.close();
+    }
+  });
 
   it("forwards offered configuration and legacy mode requests to the child and restores confirmed choices after reconnect and process reload", async () => {
     let bridge = policyBridge();

@@ -51,6 +51,7 @@ export function useAgentSession(
   onAdopted?: (agentId: string, sessionId: string) => void,
 ) {
   const orpc = useAcprouterOrpc();
+  const receiveFilesRef = useRef(false);
 
   // The Router streams a turn as an async iterator returned by `prompt`, not as
   // a standing subscription, so the adapter bridges the two: `subscribe` parks
@@ -74,6 +75,7 @@ export function useAgentSession(
     () =>
       createAgentSessionPort({
         orpc,
+        receiveFilesRef,
         agentId,
         adoptedSessionId,
         rememberSession: (id, sessionId) => lastSessionByAgent.set(id, sessionId),
@@ -86,5 +88,5 @@ export function useAgentSession(
     [agentId, orpc, adoptedSessionId],
   );
 
-  return useAcpSession(port, agentId);
+  return { ...useAcpSession(port, agentId), receiveFilesRef };
 }

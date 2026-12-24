@@ -227,7 +227,7 @@ describe("consumer-api-keys-logic tenant scoping", () => {
       await db.insert(acprouterRouterEnrollmentGrants).values({
         id,
         issuer: "https://acprouter.test",
-        clientId: "busabase-cloud-enrollment",
+        clientId: "example-client-enrollment",
         acprouterUserId: "user_test",
         acprouterSpaceId: "space_test",
         createdAt: new Date(),
