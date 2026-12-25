@@ -3,22 +3,38 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readDeviceConfig, writeDeviceConfig } from "../config";
+import { startDetached, stopDaemon } from "../daemon/local-daemon";
+import {
+  readPersistentServiceStatus,
+  startPersistentService,
+  stopPersistentService,
+} from "../daemon/service-manager";
 import { RedeemError } from "../redeem";
 import { runConnect } from "./connect";
 
 const localDaemonState = vi.hoisted(() => ({
   running: false as boolean,
-  pidInfo: null as { pid: number } | null,
+  pidInfo: null as { pid: number; startedAt: string } | null,
+  heartbeat: null as { pid: number; connected: boolean } | null,
 }));
 
 vi.mock("../daemon/local-daemon", () => ({
   resolveLocalDaemonState: vi.fn(() => ({
-    running: localDaemonState.running,
-    pidInfo: localDaemonState.pidInfo,
+    ...localDaemonState,
     logPath: "/fake/bridge.log",
   })),
   startDetached: vi.fn(async () => ({ pid: 4242, logPath: "/fake/bridge.log" })),
   startForeground: vi.fn(async () => 0),
+  stopDaemon: vi.fn(async () => {
+    localDaemonState.running = false;
+    return { action: "stopped", pid: 1234 };
+  }),
+}));
+
+vi.mock("../daemon/service-manager", () => ({
+  readPersistentServiceStatus: vi.fn(() => ({ installed: false })),
+  stopPersistentService: vi.fn(),
+  startPersistentService: vi.fn(() => ({ manager: "systemd-user" })),
 }));
 
 const redeemMock = vi.hoisted(() => vi.fn());
@@ -29,15 +45,21 @@ vi.mock("../redeem", async () => {
 
 describe("runConnect — task #6.1 re-enrollment confirmation", () => {
   let home: string;
+  const originalExitCode = process.exitCode;
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "acprouter-cli-connect-test-"));
     localDaemonState.running = false;
     localDaemonState.pidInfo = null;
+    localDaemonState.heartbeat = null;
+    vi.clearAllMocks();
     redeemMock.mockReset();
   });
 
   afterEach(() => {
+    process.exitCode = originalExitCode;
+    vi.restoreAllMocks();
+    vi.mocked(readPersistentServiceStatus).mockReset();
     rmSync(home, { recursive: true, force: true });
   });
 
@@ -50,6 +72,166 @@ describe("runConnect — task #6.1 re-enrollment confirmation", () => {
       intendedAgentSlug: null,
     });
   }
+
+  describe("replacing a running bridge", () => {
+    const target = {
+      server: "https://new.example.test",
+      dir: "/new/project",
+      token: "one-time-secret",
+      json: true,
+      confirm: async () => true,
+    };
+    const redeemed = { machineId: "machine_new", intendedAgentSlug: null };
+    const error = vi.fn();
+    const output = vi.fn();
+
+    beforeEach(() => {
+      seedExistingConfig();
+      localDaemonState.running = true;
+      localDaemonState.pidInfo = { pid: 1234, startedAt: new Date().toISOString() };
+      localDaemonState.heartbeat = { pid: 1234, connected: true };
+      vi.spyOn(console, "error").mockImplementation(error);
+      vi.spyOn(console, "log").mockImplementation(output);
+    });
+
+    it.each([true, false])(
+      "replaces only after confirmation and redemption (connected=%s)",
+      async (connected) => {
+        localDaemonState.heartbeat = { pid: 1234, connected };
+        const confirm = vi.fn(target.confirm);
+        redeemMock.mockResolvedValueOnce(redeemed);
+        await runConnect({ home, ...target, confirm });
+        expect(confirm).toHaveBeenCalledWith(expect.stringContaining("/old/dir"));
+        expect(confirm).toHaveBeenCalledBefore(redeemMock);
+        expect(redeemMock).toHaveBeenCalledTimes(1);
+        expect(redeemMock).toHaveBeenCalledBefore(vi.mocked(stopDaemon));
+        expect(stopDaemon).toHaveBeenCalledBefore(vi.mocked(startDetached));
+        expect(readDeviceConfig(home)).toMatchObject({
+          ...redeemed,
+          dir: target.dir,
+          server: target.server,
+        });
+        expect(JSON.parse(output.mock.calls[0][0])).toMatchObject({ action: "started", pid: 4242 });
+        expect(
+          JSON.stringify([confirm.mock.calls, output.mock.calls, error.mock.calls]),
+        ).not.toContain(target.token);
+      },
+    );
+
+    it("stops and starts the native service without launching an unmanaged copy", async () => {
+      vi.mocked(readPersistentServiceStatus).mockReturnValue({
+        manager: "systemd-user",
+        installed: true,
+        enabled: true,
+        running: true,
+        definitionPath: null,
+      });
+      vi.mocked(stopPersistentService).mockImplementationOnce(() => {
+        localDaemonState.running = false;
+        return { manager: "systemd-user", action: "stopped", definitionPath: null };
+      });
+      redeemMock.mockResolvedValueOnce(redeemed);
+      await runConnect({ home, ...target });
+      expect(redeemMock).toHaveBeenCalledBefore(vi.mocked(stopPersistentService));
+      expect(stopPersistentService).toHaveBeenCalledBefore(vi.mocked(startPersistentService));
+      expect(startDetached).not.toHaveBeenCalled();
+      expect(readDeviceConfig(home)?.machineId).toBe(redeemed.machineId);
+    });
+
+    it("refuses unattended JSON replacement without consuming a token or prompting", async () => {
+      await runConnect({ home, ...target, confirm: undefined });
+      expect(process.exitCode).toBe(1);
+      expect(JSON.parse(error.mock.calls[0][0]).error).toMatch(/without --json/);
+      expect(output).not.toHaveBeenCalled();
+      expect(redeemMock).not.toHaveBeenCalled();
+      expect(stopDaemon).not.toHaveBeenCalled();
+    });
+
+    it("keeps the old bridge on decline", async () => {
+      const before = readDeviceConfig(home);
+      await runConnect({ home, ...target, confirm: async () => false });
+      expect(redeemMock).not.toHaveBeenCalled();
+      expect(JSON.parse(output.mock.calls[0][0]).action).toBe("declined");
+      expect(stopDaemon).not.toHaveBeenCalled();
+      expect(readDeviceConfig(home)).toEqual(before);
+    });
+
+    it("keeps the old bridge on rejected redemption", async () => {
+      const before = readDeviceConfig(home);
+      redeemMock.mockRejectedValueOnce(new RedeemError("expired", "Token expired"));
+      await runConnect({ home, ...target });
+      expect(process.exitCode).toBe(1);
+      expect(stopDaemon).not.toHaveBeenCalled();
+      expect(stopPersistentService).not.toHaveBeenCalled();
+      expect(startDetached).not.toHaveBeenCalled();
+      expect(readDeviceConfig(home)).toEqual(before);
+    });
+
+    it("does not spend a token on a PID without a current heartbeat", async () => {
+      localDaemonState.heartbeat = null;
+      await runConnect({ home, ...target });
+      expect(process.exitCode).toBe(1);
+      expect(redeemMock).not.toHaveBeenCalled();
+      expect(stopDaemon).not.toHaveBeenCalled();
+    });
+
+    it("does not stop a new bridge that appeared while redeeming", async () => {
+      redeemMock.mockImplementationOnce(async () => {
+        localDaemonState.pidInfo = { pid: 5678, startedAt: new Date().toISOString() };
+        localDaemonState.heartbeat = { pid: 5678, connected: true };
+        return redeemed;
+      });
+      await runConnect({ home, ...target });
+      expect(process.exitCode).toBe(1);
+      expect(stopDaemon).not.toHaveBeenCalled();
+      expect(readDeviceConfig(home)?.machineId).toBe("machine_old");
+    });
+
+    it("preserves an enrollment written by a concurrent command", async () => {
+      const saved = readDeviceConfig(home);
+      if (!saved) throw new Error("Missing test enrollment");
+      const replacement = { ...saved, machineId: "other" };
+      redeemMock.mockImplementationOnce(async () => {
+        writeDeviceConfig(home, replacement);
+        return redeemed;
+      });
+      await runConnect({ home, ...target });
+      expect(process.exitCode).toBe(1);
+      expect(stopDaemon).not.toHaveBeenCalled();
+      expect(readDeviceConfig(home)).toEqual(replacement);
+    });
+
+    it("preserves the old config on shutdown failure", async () => {
+      redeemMock.mockResolvedValueOnce(redeemed);
+      vi.mocked(stopDaemon).mockRejectedValueOnce(new Error("stop timed out"));
+      await runConnect({ home, ...target });
+      expect(process.exitCode).toBe(1);
+      expect(startDetached).not.toHaveBeenCalled();
+      expect(readDeviceConfig(home)?.machineId).toBe("machine_old");
+      expect(error.mock.calls[0][0]).toContain("stop timed out");
+    });
+
+    it("keeps the new enrollment recoverable when startup fails", async () => {
+      redeemMock.mockResolvedValueOnce(redeemed);
+      vi.mocked(startDetached).mockRejectedValueOnce(new Error("launch failed"));
+      await runConnect({ home, ...target });
+      expect(process.exitCode).toBe(1);
+      expect(readDeviceConfig(home)?.machineId).toBe("machine_new");
+      expect(error.mock.calls[0][0]).toContain("acprouter start");
+    });
+
+    it("reports disconnected without replacing a tokenless running bridge", async () => {
+      localDaemonState.heartbeat = { pid: 1234, connected: false };
+      await runConnect({ home, json: true });
+      expect(JSON.parse(output.mock.calls[0][0])).toMatchObject({
+        action: "already_running",
+        pid: 1234,
+        connected: false,
+      });
+      expect(stopDaemon).not.toHaveBeenCalled();
+      expect(redeemMock).not.toHaveBeenCalled();
+    });
+  });
 
   it("declined confirmation leaves existing config untouched and never calls redeem", async () => {
     seedExistingConfig();

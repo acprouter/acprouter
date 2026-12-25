@@ -443,11 +443,11 @@ describe("sessions-logic persistence (task #12)", () => {
     if (!agentId) throw new Error("agent row never appeared");
 
     const hint = { protocolVersion: 1, workdir: "/agent", executionIdentity: { nonce: "n" } };
-    await startAgentSession(db, agentId, { hostWorkdir: hint });
+    await startAgentSession(db, agentId, { hostWorkdir: hint, firstDownloadWaitMs: 15_000 });
     await startAgentSession(db, agentId);
     await startAgentSession(db, agentId, { hostWorkdir: { blob: "x".repeat(9000) } });
     expect(received.map((params) => params._meta)).toEqual([
-      { registrySlug: "codex-acp", hostWorkdir: hint },
+      { registrySlug: "codex-acp", hostWorkdir: hint, firstDownloadWaitMs: 15_000 },
       { registrySlug: "codex-acp" },
       { registrySlug: "codex-acp" },
     ]);

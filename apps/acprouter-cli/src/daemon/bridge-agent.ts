@@ -7,12 +7,22 @@ import {
   ChannelFilesPromptBindingSchema,
   ChannelFilesScopeSchema,
   ReadChannelFileInputSchema,
+  readFirstDownloadWaitMeta,
   WriteChannelFileInputSchema,
 } from "@acprouter/contract";
+import {
+  agentTurnFailureData,
+  classifyAgentTurnFailure,
+} from "@acprouter/contract/types/agent-turn-failure";
+import {
+  AGENT_DOWNLOADING_REASON,
+  AGENT_NOT_STARTED_REASON,
+} from "@acprouter/contract/types/hosted-agents";
 import * as acp from "@agentclientprotocol/sdk";
 import type { AuthStatus } from "../config";
 import { detectAgent } from "../detect";
 import { resolveAgentDistribution, type SpawnSpec } from "./agent-distribution";
+import { waitForAgentDownload } from "./agent-download";
 import { type SpawnedAgent, spawnAndInitializeAgent } from "./agent-spawn";
 import { ChannelFileService, ChannelFilesError } from "./channel-files";
 import { terminateAgent } from "./terminate-agent";
@@ -99,6 +109,8 @@ export interface BridgeAgentDeps {
   resolveSessionDir?: (
     params: acp.NewSessionRequest | acp.LoadSessionRequest,
   ) => Promise<string | undefined>;
+  /** Tests only: replaces the npx download. */
+  waitForDownload?: typeof waitForAgentDownload;
   /**
    * How long a session's agent process may sit unused (no prompt, load,
    * setting change or file transfer) before it is ended. Defaults to
@@ -402,7 +414,25 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       log(`${session.registrySlug}: Stop ended ${ended.length} process(es) the turn started`);
   }
 
-  async function spawnSession(registrySlug: string, dir: string): Promise<SpawnedBridgeAgent> {
+  async function spawnSession(
+    params: acp.NewSessionRequest | acp.LoadSessionRequest,
+    registrySlug: string,
+    dir: string,
+  ): Promise<SpawnedBridgeAgent> {
+    const downloadWaitMs = readFirstDownloadWaitMeta(params._meta);
+    if (
+      downloadWaitMs !== undefined &&
+      !(await (deps.waitForDownload ?? waitForAgentDownload)(
+        resolveDistribution(registrySlug),
+        downloadWaitMs,
+      ))
+    ) {
+      log(`${registrySlug} is still downloading; the session was not started`);
+      throw acp.RequestError.internalError(
+        { registrySlug, reason: AGENT_DOWNLOADING_REASON },
+        "The agent is still being downloaded to this computer. Try again in a minute.",
+      );
+    }
     spawning += 1;
     try {
       await makeRoomForSession();
@@ -624,7 +654,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
     dir: string,
   ): Promise<BridgeSession> {
     const registrySlug = resolveSessionSlug(params);
-    const spawned = await spawnSession(registrySlug, dir);
+    const spawned = await spawnSession(params, registrySlug, dir);
     try {
       // Prefer `session/load`; an agent that only advertises `session/resume`
       // still reattaches the same conversation (with its context) after the
@@ -749,7 +779,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
     .onRequest(acp.methods.agent.session.new, async (ctx) => {
       const registrySlug = resolveSessionSlug(ctx.params);
       const dir = (await requestedSessionDir(ctx.params)) ?? deps.dir;
-      const spawned = await spawnSession(registrySlug, dir);
+      const spawned = await spawnSession(ctx.params, registrySlug, dir);
       const { child, inner } = spawned;
 
       let newSession: acp.NewSessionResponse;
@@ -761,9 +791,13 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
         });
       } catch (error) {
         await closeSession({ child, inner });
-        if (error instanceof acp.RequestError) throw error;
+        if (error instanceof acp.RequestError)
+          throw new acp.RequestError(error.code, error.message, {
+            ...(error.data && typeof error.data === "object" ? error.data : {}),
+            reason: AGENT_NOT_STARTED_REASON,
+          });
         throw acp.RequestError.internalError(
-          { registrySlug },
+          { registrySlug, reason: AGENT_NOT_STARTED_REASON },
           `spawned agent failed to initialize: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
@@ -959,7 +993,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
           : ChannelFilesPromptBindingSchema.safeParse(rawFileBinding);
       if (fileBinding && !fileBinding.success)
         throw acp.RequestError.invalidParams(null, "Invalid channel file prompt binding.");
-      let finishFiles: () => void;
+      let finishFiles: ReturnType<typeof channelFiles.startPrompt>;
       try {
         finishFiles = channelFiles.startPrompt(ctx.params.sessionId, fileBinding?.data);
       } catch (error) {
@@ -974,6 +1008,7 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
       touch(session);
       session.turnReaper = turnReaperFor(session);
       await session.turnReaper?.baseline();
+      let answered = false;
       // Flush updates already emitted by the child before the terminal
       // response closes the Router's event stream. Never retry the prompt.
       try {
@@ -982,14 +1017,23 @@ export function createBridgeAgentApp(deps: BridgeAgentDeps): BridgeAgentHandle {
           ...ctx.params,
           _meta: nativeMeta,
         });
+        answered = true;
         await Promise.all(pendingUpdates.get(ctx.params.sessionId) ?? []);
         return result;
+      } catch (error) {
+        // An answer from the agent ends the turn for certain; a lost process does not.
+        if (!(error instanceof acp.RequestError) || session.inner.signal.aborted) throw error;
+        await Promise.all(pendingUpdates.get(ctx.params.sessionId) ?? []);
+        throw new acp.RequestError(error.code, error.message, {
+          ...(error.data && typeof error.data === "object" ? error.data : {}),
+          ...agentTurnFailureData(classifyAgentTurnFailure(error)),
+        });
       } finally {
         // The child, rather than the outer socket, owns this lock. Closing
         // an outer request cannot permit another turn while it still runs.
         if (session.activePrompt === promptToken) session.activePrompt = null;
         touch(session);
-        finishFiles();
+        finishFiles(answered ? "answered" : "rejected");
         // Kept for a cancel that lands right as the prompt ends; replaced by the next prompt.
       }
     })

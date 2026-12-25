@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readAgentTurnFailure } from "@acprouter/contract/types/agent-turn-failure";
 import * as acp from "@agentclientprotocol/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type BridgeAgentDeps, type BridgeAgentHandle, createBridgeAgentApp } from "./bridge-agent";
@@ -149,6 +150,38 @@ describe("bridge agent processes stay bounded", () => {
       mcpServers: [],
       ...(meta ? { _meta: meta } : {}),
     });
+
+  it("starts nothing while the agent is still downloading, then works on the next try", async () => {
+    let downloaded = false;
+    const waitForDownload = vi.fn(async () => downloaded);
+    const { router } = await start({ waitForDownload });
+    const hint = { firstDownloadWaitMs: 15_000 };
+    await expect(open(router, hint)).rejects.toMatchObject({
+      data: { reason: "agent_downloading" },
+    });
+    expect(allEvents(root)).toHaveLength(0);
+    downloaded = true;
+    expect((await open(router, hint)).sessionId).toBeTruthy();
+    expect(waitForDownload).toHaveBeenLastCalledWith(expect.anything(), 15_000);
+    // A caller that did not ask for a limit simply waits for the agent to start.
+    downloaded = false;
+    expect((await open(router)).sessionId).toBeTruthy();
+    expect(waitForDownload).toHaveBeenCalledTimes(2);
+  });
+
+  it("marks an error the agent answered with, but not an agent that died mid-turn", async () => {
+    const { router } = await start();
+    const { sessionId } = await open(router);
+    await expect(prompt(router, sessionId, "usage-limit")).rejects.toMatchObject({
+      code: -32003,
+      data: { poolId: "p", agentTurnFailure: "usage_limit" },
+    });
+    // The conversation is still usable after a known failure.
+    await expect(prompt(router, sessionId)).resolves.toMatchObject({ stopReason: "end_turn" });
+    const died = await prompt(router, sessionId, "crash").catch((error: unknown) => error);
+    expect(died).toBeInstanceOf(Error);
+    expect(readAgentTurnFailure(died)).toBeNull();
+  });
 
   it("reuses a live process on load, keeps one per conversation when moved, and ends it on session/close", async () => {
     const folders = new Map<string, string>();

@@ -1,9 +1,11 @@
 "use client";
 
 import type { AgentCatalogEntryVO } from "@acprouter/contract";
+import { getHostedAgent, matchesHostedAgent } from "@acprouter/contract/types/hosted-agents";
 import { Badge } from "kui/badge";
 import { Button } from "kui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "kui/card";
+import { Input } from "kui/input";
 import { useState } from "react";
 import { formatVersionBadge } from "../utils/format-version-badge";
 import type { SessionLease } from "../utils/session-lease";
@@ -13,6 +15,17 @@ import { AddRemoteAgentDialog } from "./add-remote-agent-dialog";
 
 /** The one `remote-acp` catalog entry that's actually Buda (registry-sync.ts) — OAuth is a Buda-specific shortcut, not a generic `remote-acp` behavior. Any other `remote-acp` entry keeps the manual endpoint/API-key dialog as its only Add path. */
 const BUDA_OAUTH_ENTRY_ID = "buda";
+
+/** Shown before anyone asks for the full list: well-known agents and Buda. */
+const isFeatured = (entry: AgentCatalogEntryVO) =>
+  entry.kind === "remote-acp" || getHostedAgent(entry.id)?.featured === true;
+
+function matchesEntry(entry: AgentCatalogEntryVO, query: string): boolean {
+  const agent = getHostedAgent(entry.id);
+  return agent
+    ? matchesHostedAgent(agent, query)
+    : entry.name.toLowerCase().includes(query.trim().toLowerCase());
+}
 
 interface AgentCatalogGridProps {
   entries: AgentCatalogEntryVO[];
@@ -80,6 +93,13 @@ export function AgentCatalogGrid({
 }: AgentCatalogGridProps) {
   const [localOpenEntryId, setLocalOpenEntryId] = useState<string | null>(null);
   const [manualEntryId, setManualEntryId] = useState<string | null>(null);
+  const [showAll, setShowAll] = useState(false);
+  const [query, setQuery] = useState("");
+  // Searching always covers the whole list, folded or not.
+  const visible = query.trim()
+    ? entries.filter((entry) => matchesEntry(entry, query))
+    : entries.filter((entry) => showAll || isFeatured(entry));
+  const foldable = entries.some((entry) => !isFeatured(entry));
   // The bridged dialog's open-ness is controlled by the parent when it
   // supplies both props (design.md Decision 5); every other Add dialog below
   // keeps using `localOpenEntryId`/`manualEntryId` exactly as before — only
@@ -100,12 +120,31 @@ export function AgentCatalogGrid({
 
   return (
     <>
+      {foldable && (
+        <Input
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder={`Search ${entries.length} agents`}
+          aria-label="Search agents"
+          className="mb-4 max-w-sm"
+        />
+      )}
+      {visible.length === 0 && (
+        <p className="text-sm text-muted-foreground">No agent matches your search.</p>
+      )}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {entries.map((entry) => (
+        {visible.map((entry) => (
           <Card key={entry.id}>
             <CardHeader>
               <div className="flex items-center gap-2">
-                <CardTitle>{entry.name}</CardTitle>
+                <CardTitle>
+                  {entry.name}
+                  {getHostedAgent(entry.id)?.alias && (
+                    <span className="ml-2 text-sm font-normal text-muted-foreground">
+                      {getHostedAgent(entry.id)?.alias}
+                    </span>
+                  )}
+                </CardTitle>
                 <Badge variant="secondary">{entry.kind === "bridged" ? "Local" : "Remote"}</Badge>
                 {entry.version && (
                   <Badge variant="outline">{formatVersionBadge(entry.version)}</Badge>
@@ -137,6 +176,16 @@ export function AgentCatalogGrid({
           </Card>
         ))}
       </div>
+      {foldable && !query.trim() && (
+        <Button
+          variant="outline"
+          className="mt-4"
+          aria-expanded={showAll}
+          onClick={() => setShowAll(!showAll)}
+        >
+          {showAll ? "Show fewer agents" : `Show all ${entries.length} agents`}
+        </Button>
+      )}
 
       {bridgedOpenEntry && bridgedOpenEntry.kind === "bridged" && (
         <AddAgentDialog

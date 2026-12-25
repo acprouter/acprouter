@@ -4,6 +4,7 @@ import * as acp from "@agentclientprotocol/sdk";
 import spawn from "cross-spawn";
 import type { AuthStatus } from "../config";
 import { resolveAgentDistribution, type SpawnSpec } from "./agent-distribution";
+import { withAgentSearchPath } from "./agent-path";
 import { closeSpawnedAgent, type SpawnedAgent, spawnAndInitializeAgent } from "./agent-spawn";
 
 export interface AuthProbeOptions {
@@ -164,7 +165,10 @@ async function driveTerminalAuth(
     `${options.registrySlug} needs sign-in ("${method.name}"). Launching an interactive terminal — follow its prompts.`,
   );
   const args = [...spawnSpec.args, ...(method.args ?? [])];
-  const env = { ...process.env, ...(method.env ?? {}) };
+  const env = {
+    ...withAgentSearchPath({ ...spawnSpec.env, ...process.env }),
+    ...(method.env ?? {}),
+  };
 
   const exit = await new Promise<{ error?: Error }>((resolve) => {
     // Inherited stdio, not piped — this run IS the user's terminal login,

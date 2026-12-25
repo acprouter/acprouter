@@ -802,8 +802,15 @@ export class ChannelFileService {
     });
   }
 
-  /** Called immediately before forwarding a native prompt; a transfer can dispatch only once. */
-  startPrompt(sessionId: string, binding?: ChannelFilesPromptBinding): () => void {
+  /**
+   * Called immediately before forwarding a native prompt; a transfer can dispatch only once.
+   * Call the returned function when the prompt ends. A rejected prompt has no result to export,
+   * so its transfer is released then: kept, it would hold one of the computer's two slots for a day.
+   */
+  startPrompt(
+    sessionId: string,
+    binding?: ChannelFilesPromptBinding,
+  ): (outcome?: "answered" | "rejected") => void {
     if (!binding) {
       if (
         [...this.transfers.values()].some(
@@ -817,9 +824,10 @@ export class ChannelFileService {
     if (transfer.state !== "ready" || transfer.queued)
       throw new ChannelFilesError("TRANSFER_NOT_READY");
     transfer.state = "active";
-    return () => {
+    return (outcome = "answered") => {
       transfer.state = "settled";
       transfer.expiresAt = this.now() + SETTLED_RETENTION_MS;
+      if (outcome === "rejected") void this.disposeTransfer(transfer, true).catch(() => undefined);
     };
   }
 

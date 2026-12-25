@@ -105,3 +105,21 @@ export function readHostWorkdirMeta(meta: unknown): unknown {
     return undefined;
   return value;
 }
+
+/**
+ * `_meta` key on ACP `session/new` / `session/load`: how many milliseconds the
+ * consumer lets a first download of the agent take. A consumer that gives up on
+ * a slow start (Buda stops after 30 s) sets it; the bridge then refuses the
+ * session with `AGENT_DOWNLOADING_REASON` before anything starts, so asking
+ * again is safe. Without it the session waits for the download.
+ */
+export const FIRST_DOWNLOAD_WAIT_META_KEY = "firstDownloadWaitMs";
+const FIRST_DOWNLOAD_WAIT_MAX_MS = 5 * 60_000;
+
+export function readFirstDownloadWaitMeta(meta: unknown): number | undefined {
+  if (!meta || typeof meta !== "object") return undefined;
+  const value = (meta as Record<string, unknown>)[FIRST_DOWNLOAD_WAIT_META_KEY];
+  return typeof value === "number" && value >= 0 && value <= FIRST_DOWNLOAD_WAIT_MAX_MS
+    ? value
+    : undefined;
+}

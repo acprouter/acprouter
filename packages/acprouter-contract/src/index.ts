@@ -36,15 +36,18 @@ export {
   type StartAgentSessionOutput,
   StartAgentSessionOutputSchema,
 } from "./types/agent-session";
+export * from "./types/agent-turn-failure";
 export {
   type BridgeInitializeMeta,
   BridgeInitializeMetaSchema,
   type BridgeSessionMeta,
   BridgeSessionMetaSchema,
+  FIRST_DOWNLOAD_WAIT_META_KEY,
   HOST_WORKDIR_META_KEY,
   HOST_WORKDIR_META_MAX_LENGTH,
   parseBridgeInitializeMeta,
   parseBridgeSessionMeta,
+  readFirstDownloadWaitMeta,
   readHostWorkdirMeta,
 } from "./types/bridge-meta";
 export * from "./types/channel-files";
@@ -84,6 +87,7 @@ export {
   type RevokeGrantConsumerKeyInput,
   RevokeGrantConsumerKeyInputSchema,
 } from "./types/consumer-api-key";
+export * from "./types/hosted-agents";
 export {
   type MachineStatus,
   MachineStatusSchema,

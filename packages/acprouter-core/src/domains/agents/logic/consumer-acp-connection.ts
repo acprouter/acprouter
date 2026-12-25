@@ -43,11 +43,13 @@
 
 import {
   type AgentSessionStreamEventVO,
+  agentTurnFailureData,
   BeginChannelFilesInputSchema,
   CHANNEL_FILE_METHODS,
   ChannelFilesPromptBindingSchema,
   ChannelFilesScopeSchema,
   ReadChannelFileInputSchema,
+  readFirstDownloadWaitMeta,
   readHostWorkdirMeta,
   WriteChannelFileInputSchema,
 } from "@acprouter/contract";
@@ -170,6 +172,17 @@ function relayPermissionRequestToConsumer(
     });
 }
 
+/** An ACP protocol error created by another loaded copy of the SDK. */
+function isForeignRequestError(error: unknown): error is Error & { code: number; data?: unknown } {
+  return (
+    error instanceof Error &&
+    !(error instanceof acp.RequestError) &&
+    error.name === "RequestError" &&
+    "code" in error &&
+    typeof error.code === "number"
+  );
+}
+
 /**
  * Builds the ACP `AgentApp` for one consumer WebSocket connection. Called
  * once per connection from `apps/acprouter/src/app/api/acp/route.ts`'s
@@ -236,6 +249,11 @@ export function createConsumerAcpAgentApp(
       // The ACP SDK masks ordinary errors as "Internal error". Our logic's
       // explicit public failures need actionable messages on this transport too.
       if (error instanceof ORPCError) throw new acp.RequestError(-32000, error.message);
+      // A host such as Next.js can load the ACP SDK once per route. The bridge's
+      // error then comes from another copy, and this side's SDK would mask its
+      // code and reason as "Internal error" too.
+      if (isForeignRequestError(error))
+        throw new acp.RequestError(error.code, error.message, error.data);
       throw error;
     }
   }
@@ -312,6 +330,7 @@ export function createConsumerAcpAgentApp(
         const response = await startAgentSession(db, identity.agentId, {
           consumerId: identity.keyId,
           hostWorkdir: readHostWorkdirMeta(ctx.params._meta),
+          firstDownloadWaitMs: readFirstDownloadWaitMeta(ctx.params._meta),
         });
         return {
           sessionId: response.sessionId,
@@ -338,6 +357,7 @@ export function createConsumerAcpAgentApp(
             agentId: identity.agentId,
             sessionId: ctx.params.sessionId,
             hostWorkdir: readHostWorkdirMeta(ctx.params._meta),
+            firstDownloadWaitMs: readFirstDownloadWaitMeta(ctx.params._meta),
           },
           async () => {
             if (skipReplay) return;
@@ -572,6 +592,16 @@ export function createConsumerAcpAgentApp(
                 stopReason = event.stopReason;
                 break;
               case "session_ended":
+                if (event.agentFailure) {
+                  const data = agentTurnFailureData(event.agentFailure);
+                  throw event.agentFailure === "sign_in"
+                    ? acp.RequestError.authRequired(data)
+                    : new acp.RequestError(
+                        -32603,
+                        "The agent ended this turn with an error.",
+                        data,
+                      );
+                }
                 throw new Error(event.reason);
               default: {
                 const exhaustive: never = event;

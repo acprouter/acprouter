@@ -1,4 +1,5 @@
 import type { AgentCatalogEntryVO } from "@acprouter/contract";
+import { getHostedAgent, HOSTED_AGENTS } from "@acprouter/contract/types/hosted-agents";
 import pinnedProtocolMatrix from "../registry/pinned-protocol-matrix.json";
 import pinnedRegistry from "../registry/pinned-registry.json";
 
@@ -9,16 +10,17 @@ const FETCH_TIMEOUT_MS = 3000;
 
 /** Spawning is data, not per-agent code (spec §5.2) — this is that data's shape, verified against the live registry. */
 export interface RegistryDistribution {
-  npx?: { package: string; args?: string[] };
-  binary?: { url: string };
-  uvx?: { package: string; args?: string[] };
+  npx?: { package: string; args?: string[]; env?: Record<string, string> };
+  /** Per-platform release archives. Never downloaded here: see `resolvePinnedDistribution`. */
+  binary?: Record<string, { cmd: string; args?: string[]; env?: Record<string, string> }>;
+  uvx?: { package: string; args?: string[]; env?: Record<string, string> };
   /**
    * A bare binary the person at the machine installs and signs in to
    * themselves — no npm package, no downloadable archive (e.g. Antigravity's
    * `agy` CLI). Resolves to that binary via PATH, same as `npx`/`uvx` resolve
    * via their own package managers, just with nothing for acprouter to fetch.
    */
-  pathBinary?: { command: string; args?: string[] };
+  pathBinary?: { command: string; args?: string[]; env?: Record<string, string> };
 }
 
 export interface RegistryAgentEntry {
@@ -131,7 +133,50 @@ const LOCAL_AGENT_ENTRIES: RegistryAgentEntry[] = [
     description: "Google's Antigravity agentic coding CLI, spoken over ACP.",
     distribution: { pathBinary: { command: "agy", args: ["acp"] } },
   },
+  {
+    id: "doubao",
+    name: "Doubao",
+    version: "unpinned",
+    description: "ByteDance's Doubao (豆包) CLI, spoken over ACP. Needs version 2.38 or later.",
+    distribution: { pathBinary: { command: "doubao", args: ["acp", "serve"] } },
+  },
+  {
+    id: "kiro",
+    name: "Kiro CLI",
+    version: "unpinned",
+    description: "AWS's Kiro agentic coding CLI, spoken over ACP.",
+    distribution: { pathBinary: { command: "kiro-cli", args: ["acp"] } },
+  },
 ];
+
+/**
+ * Where an installed CLI differs from the command inside the registry's own
+ * release archive.
+ *
+ * Cursor refuses every session in a folder it has not been told to trust, and
+ * asks for that in a terminal nobody has open here. The person already chose
+ * to run Cursor in this folder, which is what the other agents go by too.
+ */
+const INSTALLED_CLI_OVERRIDES: Record<string, { command?: string; args?: string[] }> = {
+  cursor: { args: ["acp", "--trust"] },
+  poolside: { command: "pool" },
+};
+
+/** `./dist-package/cursor-agent` → `cursor-agent`: the name its installer puts on PATH. */
+function installedCli(entry: RegistryAgentEntry): RegistryDistribution | null {
+  const archive = entry.distribution.binary?.["linux-x86_64"];
+  if (!archive) return null;
+  const override = INSTALLED_CLI_OVERRIDES[entry.id];
+  const command = override?.command ?? archive.cmd.split("/").pop();
+  if (!command) return null;
+  return {
+    pathBinary: {
+      command,
+      args: override?.args ?? archive.args ?? [],
+      ...(archive.env ? { env: archive.env } : {}),
+    },
+  };
+}
 
 /**
  * Registry-only spawning (spec §8.2), for `acprouter-cli` — never the
@@ -141,26 +186,19 @@ const LOCAL_AGENT_ENTRIES: RegistryAgentEntry[] = [
  * this lookup is that it must not depend on, or be steerable through, a
  * network call at spawn time — a Router that could influence what "the
  * registry" says would defeat the invariant it exists to enforce.
+ *
+ * Agents the registry only ships as release archives resolve to the CLI the
+ * person installed and signed in to themselves (`pathBinary`); this package
+ * never downloads and runs an archive.
  */
 export function resolvePinnedDistribution(registrySlug: string): RegistryDistribution | null {
   const local = LOCAL_AGENT_ENTRIES.find((a) => a.id === registrySlug);
   if (local) return local.distribution;
   const entry = (pinnedRegistry as RawRegistryFile).agents.find((a) => a.id === registrySlug);
-  return entry?.distribution ?? null;
+  if (!entry) return null;
+  if (entry.distribution.npx || entry.distribution.uvx) return entry.distribution;
+  return installedCli(entry);
 }
-
-/** The MVP's bridged catalog entries resolved against the real upstream registry (spec §9 Phase 1). */
-const MVP_BRIDGED_SLUGS = ["claude-acp", "codex-acp", "codebuddy-code"] as const;
-
-/** Bridged catalog entries sourced from `LOCAL_AGENT_ENTRIES` instead of the upstream registry. */
-const MVP_LOCAL_BRIDGED_SLUGS = ["antigravity"] as const;
-
-const MVP_DISPLAY_NAMES: Record<string, string> = {
-  "claude-acp": "Claude Code",
-  "codex-acp": "Codex",
-  antigravity: "Antigravity",
-  "codebuddy-code": "CodeBuddy Code",
-};
 
 /**
  * Synchronous name lookup for a bridged registry slug — used by
@@ -172,43 +210,31 @@ const MVP_DISPLAY_NAMES: Record<string, string> = {
  * recording with *some* label.
  */
 export function displayNameForRegistrySlug(registrySlug: string): string {
-  return MVP_DISPLAY_NAMES[registrySlug] ?? registrySlug;
+  return getHostedAgent(registrySlug)?.name ?? registrySlug;
 }
 
 /**
- * The full MVP catalog: the two bridged entries resolved from the synced
- * upstream registry, the local-only bridged entries (Antigravity) resolved
- * from `LOCAL_AGENT_ENTRIES` instead, plus Buda — which is `remote-acp` and
- * not eligible for official registry listing at all (no URL-based
- * `distribution` exists), so it stays a static entry rather than something
- * "synced".
+ * The full catalog: every `HOSTED_AGENTS` entry, described by the synced
+ * upstream registry or by `LOCAL_AGENT_ENTRIES`, plus Buda — which is
+ * `remote-acp` and not eligible for official registry listing at all (no
+ * URL-based `distribution` exists), so it stays a static entry rather than
+ * something "synced".
  */
 export async function getAgentCatalog(): Promise<AgentCatalogEntryVO[]> {
   const { agents, source } = await fetchRegistry();
   const bySlug = new Map(agents.map((a) => [a.id, a]));
-
-  const bridged: AgentCatalogEntryVO[] = MVP_BRIDGED_SLUGS.map((slug) => {
-    const entry = bySlug.get(slug);
-    return {
-      id: slug,
-      name: MVP_DISPLAY_NAMES[slug] ?? slug,
-      description: entry?.description ?? "Spawned on the machine you connect.",
-      kind: "bridged" as const,
-      version: entry?.version ?? null,
-      source,
-    };
-  });
-
   const localBySlug = new Map(LOCAL_AGENT_ENTRIES.map((a) => [a.id, a]));
-  const localBridged: AgentCatalogEntryVO[] = MVP_LOCAL_BRIDGED_SLUGS.map((slug) => {
-    const entry = localBySlug.get(slug);
+
+  const bridged: AgentCatalogEntryVO[] = HOSTED_AGENTS.map(({ slug, name }) => {
+    const local = localBySlug.get(slug);
+    const entry = local ?? bySlug.get(slug);
     return {
       id: slug,
-      name: MVP_DISPLAY_NAMES[slug] ?? slug,
+      name,
       description: entry?.description ?? "Spawned on the machine you connect.",
       kind: "bridged" as const,
       version: entry?.version ?? null,
-      source: "static",
+      source: local ? "static" : source,
     };
   });
 
@@ -221,5 +247,5 @@ export async function getAgentCatalog(): Promise<AgentCatalogEntryVO[]> {
     source: "static",
   };
 
-  return [...bridged, ...localBridged, buda];
+  return [...bridged, buda];
 }

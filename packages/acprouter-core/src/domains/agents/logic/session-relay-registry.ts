@@ -1,4 +1,4 @@
-import type { AgentSessionStreamEventVO } from "@acprouter/contract";
+import type { AgentSessionStreamEventVO, AgentTurnFailure } from "@acprouter/contract";
 import type * as acp from "@agentclientprotocol/sdk";
 import { ORPCError } from "@orpc/server";
 import type { Database } from "../../../db";
@@ -40,7 +40,7 @@ export type SessionStreamEvent =
     }
   | { type: "permission_resolved"; optionId: string }
   | { type: "turn_ended"; stopReason: acp.StopReason }
-  | { type: "session_ended"; reason: string };
+  | { type: "session_ended"; reason: string; agentFailure?: AgentTurnFailure };
 
 /**
  * Codex ACP versions before the typed-notice extension encode diagnostics as
@@ -75,7 +75,11 @@ export function toStreamEventVO(event: SessionStreamEvent): AgentSessionStreamEv
     case "turn_ended":
       return { type: "turn_ended", stopReason: event.stopReason };
     case "session_ended":
-      return { type: "session_ended", reason: event.reason };
+      return {
+        type: "session_ended",
+        reason: event.reason,
+        ...(event.agentFailure ? { agentFailure: event.agentFailure } : {}),
+      };
     default:
       return event satisfies never;
   }

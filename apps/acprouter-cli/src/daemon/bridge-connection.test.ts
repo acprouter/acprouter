@@ -99,7 +99,10 @@ describe("startBridgeConnection — task #6.4 credential-as-header, never in the
     expect(wsConstructorCalls).toHaveLength(1);
     const [call] = wsConstructorCalls;
     expect(call.url).not.toContain("raw-bridge-secret");
-    expect(call.options).toEqual({ headers: { Authorization: "Bearer raw-bridge-secret" } });
+    expect(call.options).toEqual({
+      headers: { Authorization: "Bearer raw-bridge-secret" },
+      handshakeTimeout: 10_000,
+    });
 
     await handle.stop();
   });
@@ -119,7 +122,7 @@ describe("startBridgeConnection — task #6.4 credential-as-header, never in the
     );
 
     expect(wsConstructorCalls).toHaveLength(1);
-    expect(wsConstructorCalls[0].options).toBeUndefined();
+    expect(wsConstructorCalls[0].options).toEqual({ headers: undefined, handshakeTimeout: 10_000 });
 
     await handle.stop();
   });
@@ -145,7 +148,10 @@ describe("startBridgeConnection — task #6.4 credential-as-header, never in the
     expect(wsConstructorCalls[0].url).toBe(
       "wss://buda.example.test/api/connectors/acp-bridge?connectorId=cnr_1",
     );
-    expect(wsConstructorCalls[0].options).toEqual({ headers: { "X-Buda-Connector-Id": "cnr_1" } });
+    expect(wsConstructorCalls[0].options).toEqual({
+      headers: { "X-Buda-Connector-Id": "cnr_1" },
+      handshakeTimeout: 10_000,
+    });
 
     await handle.stop();
   });

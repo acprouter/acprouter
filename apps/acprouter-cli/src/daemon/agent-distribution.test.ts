@@ -33,4 +33,15 @@ describe("resolveAgentDistribution", () => {
       args: ["acp"],
     });
   });
+
+  it("passes along the variables the registry sets, and runs Python agents through uvx", () => {
+    expect(resolveAgentDistribution("auggie")).toMatchObject({
+      command: "npx",
+      env: { AUGMENT_DISABLE_AUTO_UPDATE: "1" },
+    });
+    expect(resolveAgentDistribution("minion-code")).toEqual({
+      command: "uvx",
+      args: ["minion-code@0.1.44", "acp"],
+    });
+  });
 });

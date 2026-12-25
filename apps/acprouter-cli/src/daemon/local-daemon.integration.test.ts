@@ -1,12 +1,25 @@
 import type { ChildProcessByStdio } from "node:child_process";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { configFilePath, heartbeatFilePath, pidFilePath, writeDeviceConfig } from "../config";
+import {
+  configFilePath,
+  heartbeatFilePath,
+  pidFilePath,
+  readDeviceConfig,
+  writeDeviceConfig,
+} from "../config";
 
 /**
  * Exercises the real CLI as a subprocess against a scratch home directory —
@@ -136,6 +149,42 @@ describe("acprouter-cli daemon lifecycle", () => {
     const secondResult = readJson(second.stdout) as { action: string; pid: number };
     expect(secondResult.action).toBe("already_running");
     expect(secondResult.pid).toBe(firstPid);
+  });
+
+  it("switches a live bridge to a new directory after confirmation without manual stop", () => {
+    const args = ["connect", "--server", fakeRouter.url, "--token"];
+    const first = runCli([...args, "first"], home);
+    expect(first.status).toBe(0);
+    const { pid } = JSON.parse(first.stdout);
+    const original = readDeviceConfig(home);
+    const retry = (input: string) =>
+      spawnSync(process.execPath, [TSX_BIN, CLI_ENTRY, ...args, "second", "--home", home], {
+        cwd: home,
+        input,
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+    const cancelled = retry("");
+    expect(cancelled.stdout).toMatch(/cancelled/i);
+    expect(readDeviceConfig(home)).toEqual(original);
+    expect(() => process.kill(pid, 0)).not.toThrow();
+
+    const second = retry("y\n");
+    expect(second.status).toBe(0);
+    expect(second.stdout).toContain("active sessions");
+    expect(readDeviceConfig(home)?.machineId).not.toBe(original?.machineId);
+    expect(realpathSync(readDeviceConfig(home)?.dir ?? "")).toBe(realpathSync(home));
+    expect(() => process.kill(pid, 0)).toThrow();
+    const current = JSON.parse(runCli(["status"], home).stdout);
+    expect(current.status).toBe("running");
+    expect(current.pid).not.toBe(pid);
+  }, 25_000);
+
+  it("does not create an idle bridge on restart before registration", () => {
+    const result = runCli(["restart"], home);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/connect/i);
+    expect(existsSync(pidFilePath(home))).toBe(false);
   });
 
   it("can stop a foreground bridge from another terminal", async () => {
