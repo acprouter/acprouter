@@ -1,4 +1,4 @@
-import { resolveAcprouterHome } from "../config";
+import { hasEnrollment, readDeviceConfig, resolveAcprouterHome } from "../config";
 import {
   DEFAULT_STOP_TIMEOUT_MS,
   resolveLocalDaemonState,
@@ -19,6 +19,11 @@ export interface RestartOptions {
 export async function runRestart(options: RestartOptions): Promise<void> {
   const home = resolveAcprouterHome(options.home);
   try {
+    if (!hasEnrollment(readDeviceConfig(home))) {
+      throw new Error(
+        "No valid enrollment. Run the connect command from the Router dashboard first.",
+      );
+    }
     const service = readPersistentServiceStatus();
     if (service.installed) {
       if (service.running !== true && resolveLocalDaemonState(home).running) {

@@ -1,4 +1,6 @@
+import { HOSTED_AGENTS } from "@acprouter/contract/types/hosted-agents";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import pinnedRegistry from "../registry/pinned-registry.json";
 import {
   fetchProtocolMatrix,
   fetchRegistry,
@@ -52,7 +54,10 @@ describe("registry-sync", () => {
       vi.fn(() => Promise.reject(new Error("network down"))),
     );
     const catalog = await getAgentCatalog();
-    expect(catalog).toHaveLength(5);
+    expect(catalog.map((entry) => entry.id)).toEqual([
+      ...HOSTED_AGENTS.map((agent) => agent.slug),
+      "buda",
+    ]);
 
     const claude = catalog.find((e) => e.id === "claude-acp");
     expect(claude).toMatchObject({ kind: "bridged", source: "pinned" });
@@ -70,7 +75,7 @@ describe("registry-sync", () => {
     const codebuddy = catalog.find((e) => e.id === "codebuddy-code");
     expect(codebuddy).toMatchObject({
       kind: "bridged",
-      name: "CodeBuddy Code",
+      name: "CodeBuddy",
       source: "pinned",
       version: "2.191.0",
     });
@@ -101,6 +106,14 @@ describe("registry-sync", () => {
     expect(claude).toMatchObject({ version: "9.9.9", source: "live" });
   });
 
+  it("neither offers nor starts the retired Agoragentic agent, even with stale registry data", async () => {
+    const id = "agoragentic-acp";
+    vi.stubGlobal("fetch", async () => Response.json({ agents: [{ id, name: "Agoragentic" }] }));
+
+    expect(resolvePinnedDistribution(id)).toBeNull();
+    expect(await getAgentCatalog()).not.toContainEqual(expect.objectContaining({ id }));
+  });
+
   it("resolvePinnedDistribution resolves Antigravity's pathBinary without a network call", () => {
     expect(resolvePinnedDistribution("antigravity")).toEqual({
       pathBinary: { command: "agy", args: ["acp"] },
@@ -110,6 +123,34 @@ describe("registry-sync", () => {
   it("resolvePinnedDistribution still resolves upstream-mirrored slugs after adding local entries", () => {
     expect(resolvePinnedDistribution("claude-acp")).toEqual({
       npx: { package: "@agentclientprotocol/claude-agent-acp@0.67.0" },
+    });
+  });
+
+  it("offers every agent in the pinned registry, and can start every agent it offers", () => {
+    const offered = HOSTED_AGENTS.map((agent) => agent.slug);
+    expect(new Set(offered).size).toBe(offered.length);
+    expect(offered).toEqual(expect.arrayContaining(pinnedRegistry.agents.map((agent) => agent.id)));
+    for (const agent of HOSTED_AGENTS) {
+      const distribution = resolvePinnedDistribution(agent.slug);
+      expect(distribution, agent.slug).not.toBeNull();
+      // `requiresCli` is what tells people to install something first.
+      expect(Boolean(agent.requiresCli), agent.slug).toBe(!distribution?.npx);
+      expect(agent.setupUrl, agent.slug).toMatch(/^https:\/\//);
+    }
+  });
+
+  it("starts archive-only agents through the CLI the person installed", () => {
+    expect(resolvePinnedDistribution("opencode")).toEqual({
+      pathBinary: { command: "opencode", args: ["acp"] },
+    });
+    expect(resolvePinnedDistribution("cursor")).toEqual({
+      pathBinary: { command: "cursor-agent", args: ["acp", "--trust"] },
+    });
+    expect(resolvePinnedDistribution("poolside")).toEqual({
+      pathBinary: { command: "pool", args: ["acp"] },
+    });
+    expect(resolvePinnedDistribution("doubao")).toEqual({
+      pathBinary: { command: "doubao", args: ["acp", "serve"] },
     });
   });
 });

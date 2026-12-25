@@ -1,11 +1,14 @@
 import { buildPromptContent } from "@acp-ui/core/prompt";
 import {
   type AgentSessionStreamEventVO,
+  type AgentTurnFailure,
   type AnswerAgentSessionPermissionOutput,
   type ChannelFilesPromptBinding,
+  FIRST_DOWNLOAD_WAIT_META_KEY,
   HOST_WORKDIR_META_KEY,
   type PromptAgentSessionInput,
   parseBridgeSessionMeta,
+  readAgentTurnFailure,
   readHostWorkdirMeta,
 } from "@acprouter/contract";
 import * as acp from "@agentclientprotocol/sdk";
@@ -365,14 +368,33 @@ async function dialRemoteAcpConnectionForSession(
   return { connection, socket, initializeResult };
 }
 
+/** Shown in the dashboard. The agent's own message usually arrived as text already. */
+const AGENT_TURN_FAILURE_REASONS: Record<AgentTurnFailure, string> = {
+  sign_in: "The agent is not signed in. Sign in to it on the connected computer, then retry.",
+  usage_limit: "The agent's account has reached its usage limit.",
+  failed: "The agent stopped with an error. Run acprouter logs on that computer for details.",
+};
+
+interface BridgeStartOptions {
+  hostWorkdir?: unknown;
+  firstDownloadWaitMs?: number;
+}
+
 /**
- * A consumer's host-workdir hint (`_meta.hostWorkdir`), forwarded verbatim and
- * only to a bridged machine: the bridge decides whether and how to honour it
- * (see `HOST_WORKDIR_META_KEY`). Remote ACP agents never receive it.
+ * A consumer's hints for starting the agent (`HOST_WORKDIR_META_KEY`,
+ * `FIRST_DOWNLOAD_WAIT_META_KEY`), forwarded only to a bridged machine: the
+ * bridge decides whether and how to honour them. Remote ACP agents never
+ * receive them.
  */
-function hostWorkdirMeta(agent: Pick<AgentPO, "kind">, hostWorkdir: unknown) {
-  const value = readHostWorkdirMeta({ [HOST_WORKDIR_META_KEY]: hostWorkdir });
-  return agent.kind === "bridged" && value !== undefined ? { [HOST_WORKDIR_META_KEY]: value } : {};
+function bridgeStartMeta(agent: Pick<AgentPO, "kind">, options: BridgeStartOptions) {
+  if (agent.kind !== "bridged") return {};
+  const workdir = readHostWorkdirMeta({ [HOST_WORKDIR_META_KEY]: options.hostWorkdir });
+  return {
+    ...(workdir !== undefined ? { [HOST_WORKDIR_META_KEY]: workdir } : {}),
+    ...(options.firstDownloadWaitMs !== undefined
+      ? { [FIRST_DOWNLOAD_WAIT_META_KEY]: options.firstDownloadWaitMs }
+      : {}),
+  };
 }
 
 // The bridge can return arbitrary messages and data, including local paths or
@@ -445,7 +467,7 @@ function dashboardBridgeStartError(
 export async function startAgentSession(
   db: Database,
   agentId: string,
-  options: { consumerId?: string; hostWorkdir?: unknown } = {},
+  options: { consumerId?: string } & BridgeStartOptions = {},
 ): Promise<acp.NewSessionResponse> {
   const resolved = await resolveConnectionForNewSession(db, agentId);
   const { agent, connection } = resolved;
@@ -457,7 +479,7 @@ export async function startAgentSession(
     response = await connection.agent.request(acp.methods.agent.session.new, {
       cwd: agent.cwd ?? "/",
       mcpServers: [],
-      _meta: { registrySlug: agent.registrySlug, ...hostWorkdirMeta(agent, options.hostWorkdir) },
+      _meta: { registrySlug: agent.registrySlug, ...bridgeStartMeta(agent, options) },
     });
   } catch (error) {
     finishSourceCreation?.();
@@ -571,7 +593,7 @@ export async function startAgentSession(
 /** Attach the existing runtime; history is replayed separately by the consumer ACP handler. */
 export async function loadAgentSession(
   db: Database,
-  input: { agentId: string; sessionId: string; hostWorkdir?: unknown },
+  input: { agentId: string; sessionId: string } & BridgeStartOptions,
   replay?: () => Promise<void>,
 ): Promise<acp.LoadSessionResponse> {
   const agent = await requireOwnedSession(db, input);
@@ -659,7 +681,7 @@ export async function loadAgentSession(
         sessionId: input.sessionId,
         cwd: agent.cwd ?? "/",
         mcpServers: [],
-        _meta: { registrySlug: agent.registrySlug, ...hostWorkdirMeta(agent, input.hostWorkdir) },
+        _meta: { registrySlug: agent.registrySlug, ...bridgeStartMeta(agent, input) },
       });
       rememberSessionCapabilities(
         input.sessionId,
@@ -915,6 +937,7 @@ async function* dispatchPrompt(
       });
     })
     .catch((error: unknown) => {
+      const agentFailure = readAgentTurnFailure(error);
       // Covers both a real ACP error response AND the connection dropping
       // mid-turn (`kill -9` on the machine, network blip) — `connection.agent
       // .request` rejects either way, and both are legitimately "the session
@@ -922,9 +945,12 @@ async function* dispatchPrompt(
       // criterion 12's "stated reason," not just criterion 12's timeout path).
       emitSessionTerminal(Promise.resolve(db), input.sessionId, {
         type: "session_ended",
-        reason: input.channelFiles
-          ? "The host could not complete the file transfer prompt."
-          : `The prompt failed: ${error instanceof Error ? error.message : String(error)}`,
+        reason: agentFailure
+          ? AGENT_TURN_FAILURE_REASONS[agentFailure]
+          : input.channelFiles
+            ? "The host could not complete the file transfer prompt."
+            : `The prompt failed: ${error instanceof Error ? error.message : String(error)}`,
+        ...(agentFailure ? { agentFailure } : {}),
       });
     });
   track(request);

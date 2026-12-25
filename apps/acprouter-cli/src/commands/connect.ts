@@ -1,5 +1,6 @@
 import os from "node:os";
 import { createInterface } from "node:readline/promises";
+import { isDeepStrictEqual } from "node:util";
 import {
   type AuthStatus,
   formatAuthStatus,
@@ -15,10 +16,14 @@ import {
   startForeground,
   stopDaemon,
 } from "../daemon/local-daemon";
-import { readPersistentServiceStatus, startPersistentService } from "../daemon/service-manager";
+import {
+  readPersistentServiceStatus,
+  startPersistentService,
+  stopPersistentService,
+} from "../daemon/service-manager";
 import { detectAgent } from "../detect";
 import { printError, printResult } from "../output";
-import { RedeemError, redeemEnrollmentToken } from "../redeem";
+import { type RedeemSuccess, redeemEnrollmentToken } from "../redeem";
 import { resolveCliVersion } from "../version";
 
 export interface ConnectOptions {
@@ -42,8 +47,11 @@ export interface ConnectOptions {
 async function promptConfirm(question: string): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    const answer = await rl.question(`${question} [y/N] `);
-    return /^y(es)?$/i.test(answer.trim());
+    rl.setPrompt(`${question} [y/N] `);
+    rl.prompt();
+    // EOF without an answer must also finish the command.
+    for await (const answer of rl) return /^y(es)?$/i.test(answer.trim());
+    return false;
   } finally {
     rl.close();
   }
@@ -96,108 +104,83 @@ interface ConnectResult {
   dir: string;
   pid: number | null;
   logPath: string;
+  connected?: boolean | null;
   /** Populated only on the first-time (redeeming) path — self-heal reuses whatever was detected then. */
   detection?: { slug: string; installed: boolean; version: string | null; reason: string | null };
   /** Set at first-time enrollment, then just re-reported by self-heal — see `DeviceConfig.authStatus`. */
   authStatus?: AuthStatus | null;
 }
 
-/**
- * Idempotent and re-runnable, per spec §5.4b: running `connect` again never
- * errors, never starts a second copy, and self-heals a registered-but-dead
- * bridge — the user's recovery action for anything is "run the same command
- * again."
- */
+/** Tokenless retries reuse the current identity. A dashboard token requests a new one. */
 export async function runConnect(options: ConnectOptions): Promise<void> {
   const home = resolveAcprouterHome(options.home);
   const state = resolveLocalDaemonState(home);
+  const existing = readDeviceConfig(home);
+  const { server, token } = options;
+  const selfHealing = token === undefined;
 
-  if (state.running) {
-    const config = readDeviceConfig(home);
+  if (state.running && selfHealing) {
     printResult<ConnectResult>(
       {
         action: "already_running",
-        server: config?.server ?? "unknown",
-        dir: config?.dir ?? "unknown",
+        server: existing?.server ?? "unknown",
+        dir: existing?.dir ?? "unknown",
         pid: state.pidInfo?.pid ?? null,
         logPath: state.logPath,
+        connected: state.heartbeat?.connected ?? null,
       },
       options,
-      (r) => [`Already connected. Server: ${r.server}. PID: ${r.pid}.`],
+      (r) => {
+        const status = r.connected
+          ? "Already connected."
+          : `Bridge already running. Router connection ${r.connected === false ? "disconnected" : "unknown"}. Run acprouter doctor.`;
+        return [`${status} Server: ${r.server}. PID: ${r.pid}.`];
+      },
     );
     return;
   }
 
-  const existing = readDeviceConfig(home);
-  const selfHealing = existing !== null;
+  const fail = (message: string) => {
+    printError(message, options);
+    process.exitCode = 1;
+  };
   let detection: ConnectResult["detection"];
-
-  // Task #6.1: an existing config PLUS a freshly supplied `--token` means the
-  // user is re-enrolling this machine — swapping its device identity for a
-  // different one (a different grant, a different Router, or just a fresh
-  // token after revoking the old one). That's materially different from the
-  // ordinary self-heal case (no token, just restart a dead bridge against
-  // the SAME already-stored identity), and silently overwriting a working
-  // enrollment because a stale/copy-pasted token happened to be present on
-  // the command line would be a real footgun — so this path alone requires
-  // explicit confirmation before `redeemEnrollmentToken` is ever called.
-  if (existing !== null && options.token) {
-    const confirm = options.confirm ?? promptConfirm;
-    const proceed = await confirm(
-      `This machine is already connected to ${existing.server}. Re-enrolling with a new token will replace its stored identity. Continue?`,
-    );
-    if (!proceed) {
-      printResult<{ action: "declined" }>({ action: "declined" }, options, () => [
-        "Re-enrollment cancelled. Existing connection left untouched.",
-      ]);
-      return;
+  if (!selfHealing || !hasEnrollment(existing)) {
+    if (!server || !token) {
+      return fail("connect requires --server <url> and --token <one-time token> for enrollment.");
     }
-  }
-
-  // A redeem happens either on first-time setup (`!selfHealing`) or on a
-  // confirmed re-enrollment (`existing !== null && options.token`, already
-  // gated on explicit confirmation above) — in both cases a token was
-  // supplied and must be redeemed before the stored config can change. A
-  // bare self-heal (existing config, no token) skips this entirely and
-  // falls straight through to restarting the bridge against the config
-  // that's already on disk.
-  const isReenrolling = existing !== null && Boolean(options.token);
-  if (!selfHealing || isReenrolling) {
-    if (!options.server || !options.token) {
-      printError(
-        "connect requires --server <url> and --token <one-time token> for first-time setup.",
-        options,
-      );
-      process.exitCode = 1;
-      return;
-    }
-
-    let redeemed: {
-      machineId: string;
-      intendedAgentSlug: string | null;
-      bridgeCredential?: string;
-    };
-    try {
-      redeemed = await redeemEnrollmentToken(
-        options.server,
-        options.token,
-        os.hostname(),
-        resolveCliVersion(),
-      );
-    } catch (error) {
-      // Shows WHY in the terminal — "invalid_token"/"expired"/"already_used"
-      // /"network_error" are each a distinct, actionable reason, never a
-      // generic failure (spec §3, acceptance criterion 2/10). Critically,
-      // nothing has been written to disk yet at this point — a failed
-      // redeem (first-time OR re-enrollment) always leaves whatever
-      // config/session already existed completely untouched.
-      const message = error instanceof RedeemError ? error.message : String(error);
-      printError(`Enrollment failed: ${message}`, options);
-      process.exitCode = 1;
-      return;
-    }
-
     const dir = options.dir ?? process.cwd();
+    if (state.running && !state.heartbeat) {
+      return fail(
+        "Cannot verify the running bridge's heartbeat. Run acprouter doctor before reconnecting.",
+      );
+    }
+    if (existing || state.running) {
+      if (options.json && !options.confirm) {
+        return fail(
+          "Re-enrollment requires confirmation. Run the dashboard command without --json.",
+        );
+      }
+      const confirm = options.confirm ?? promptConfirm;
+      const current = existing ? `${existing.server} (dir: ${existing.dir})` : "the running bridge";
+      const proceed = await confirm(
+        `Replace ${current} with ${server} (dir: ${dir})? This replaces the saved identity and can interrupt active sessions. Continue?`,
+      );
+      if (!proceed) {
+        printResult<{ action: "declined" }>({ action: "declined" }, options, () => [
+          "Re-enrollment cancelled. Existing connection left untouched.",
+        ]);
+        return;
+      }
+    }
+
+    let redeemed: RedeemSuccess;
+    try {
+      redeemed = await redeemEnrollmentToken(server, token, os.hostname(), resolveCliVersion());
+    } catch (error) {
+      // Keep the old bridge serving its sessions even if the token is expired or already used.
+      return fail(`Enrollment failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
 
     // Detect NOW, at connect time — the whole point (task #6) is catching a
     // missing agent binary here, visibly, instead of failing later and
@@ -223,37 +206,64 @@ export async function runConnect(options: ConnectOptions): Promise<void> {
       });
     }
 
-    writeDeviceConfig(home, {
-      server: options.server,
-      machineId: redeemed.machineId,
-      dir,
-      connectedAt: new Date().toISOString(),
-      intendedAgentSlug: redeemed.intendedAgentSlug,
-      authStatus,
-      bridgeCredential: redeemed.bridgeCredential,
-    });
+    // Confirmation and the auth probe can take minutes. Another CLI may have
+    // changed the identity or started a different bridge while we waited.
+    const checkBridge = () => {
+      const current = resolveLocalDaemonState(home);
+      if (
+        !isDeepStrictEqual(readDeviceConfig(home), existing) ||
+        (current.running && (!state.running || !isDeepStrictEqual(state.pidInfo, current.pidInfo)))
+      ) {
+        throw new Error("The bridge changed during enrollment. Check acprouter status.");
+      }
+      if (current.running && !current.heartbeat) {
+        throw new Error("Cannot verify the bridge heartbeat. Run acprouter doctor.");
+      }
+      return current;
+    };
+
+    try {
+      const current = checkBridge();
+      if (current.running && current.pidInfo) {
+        // Stop the manager first so it cannot restart the old bridge during the switch.
+        if (readPersistentServiceStatus().installed) stopPersistentService();
+        if (checkBridge().running) await stopDaemon({ home, expected: current.pidInfo });
+        if (checkBridge().running) throw new Error("The previous bridge is still running.");
+      }
+      writeDeviceConfig(home, {
+        server,
+        machineId: redeemed.machineId,
+        dir,
+        connectedAt: new Date().toISOString(),
+        intendedAgentSlug: redeemed.intendedAgentSlug,
+        authStatus,
+        bridgeCredential: redeemed.bridgeCredential,
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return fail(
+        `${reason} The token was used. Get a new connect command from the Router dashboard.`,
+      );
+    }
   }
 
   const config = readDeviceConfig(home);
-  if (!config) {
-    printError("Failed to persist device config.", options);
-    process.exitCode = 1;
-    return;
-  }
+  if (!config) return fail("Failed to persist device config.");
 
-  if (options.foreground) {
-    const code = await startForeground({ home });
-    process.exitCode = code;
-    return;
-  }
+  try {
+    if (options.foreground) {
+      const code = await startForeground({ home });
+      if (code !== 0) throw new Error(`Bridge exited with code ${code}.`);
+      process.exitCode = code;
+      return;
+    }
 
-  const service = readPersistentServiceStatus();
-  if (service.installed) {
-    try {
+    const service = readPersistentServiceStatus();
+    if (service.installed) {
       const started = startPersistentService();
       printResult(
         {
-          action: selfHealing && !isReenrolling ? "self_healed" : "started",
+          action: selfHealing ? "self_healed" : "started",
           manager: started.manager,
           definitionPath: started.definitionPath,
           server: config.server,
@@ -264,14 +274,9 @@ export async function runConnect(options: ConnectOptions): Promise<void> {
           `${r.action === "self_healed" ? "Reconnected" : "Connected"} through ${r.manager}. Server: ${r.server}. Dir: ${r.dir}.`,
         ],
       );
-    } catch (error) {
-      printError(error instanceof Error ? error.message : String(error), options);
-      process.exitCode = 1;
+      return;
     }
-    return;
-  }
 
-  try {
     const started = await startDetached({ home });
     printResult<ConnectResult>(
       {
@@ -279,7 +284,7 @@ export async function runConnect(options: ConnectOptions): Promise<void> {
         // overwrote the stored config, same as first-time `started` — only
         // a bare restart against an unchanged, already-stored config is a
         // genuine "self_healed".
-        action: selfHealing && !isReenrolling ? "self_healed" : "started",
+        action: selfHealing ? "self_healed" : "started",
         server: config.server,
         dir: config.dir,
         pid: started.pid,
@@ -307,7 +312,7 @@ export async function runConnect(options: ConnectOptions): Promise<void> {
       },
     );
   } catch (error) {
-    printError(error instanceof Error ? error.message : String(error), options);
-    process.exitCode = 1;
+    const reason = error instanceof Error ? error.message : String(error);
+    fail(`${reason} Enrollment saved. Run acprouter start to retry.`);
   }
 }

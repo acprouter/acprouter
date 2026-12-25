@@ -274,6 +274,17 @@ rl.on("line", async (line) => {
     const { sessionId } = message.params;
     turns += 1;
     save();
+    const text = message.params.prompt[0]?.text;
+    if (text === "usage-limit") {
+      const error = {
+        code: -32003,
+        message: "You've hit your usage limit.",
+        data: { poolId: "p" },
+      };
+      send({ jsonrpc: "2.0", id: message.id, error });
+      return;
+    }
+    if (text === "crash") process.exit(1);
     // Like an agent allowed to write only inside its own working folder (Codex
     // workspace-write, Claude Code accept-edits): it reads a channel's input
     // and writes a generated file for `[send:]`, but refuses any path outside cwd.

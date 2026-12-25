@@ -1,6 +1,7 @@
 "use client";
 
 import type { AgentCatalogEntryVO } from "@acprouter/contract";
+import { getHostedAgent, type HostedAgent } from "@acprouter/contract/types/hosted-agents";
 import { Button } from "kui/button";
 import {
   Dialog,
@@ -85,7 +86,10 @@ function AddAgentAttempt({
   onCleanupDispatch,
 }: AddAgentDialogProps) {
   const orpc = useAcprouterOrpc();
-  const [needsSetup, setNeedsSetup] = useState(entry.id === "antigravity");
+  const hosted = getHostedAgent(entry.id);
+  const [needsSetup, setNeedsSetup] = useState(
+    Boolean(hosted?.requiresCli || hosted?.install || hosted?.signIn),
+  );
   const titleRef = useRef<HTMLHeadingElement>(null);
   const [state, setState] = useState<EnrollmentFlowState>({
     phase: { phase: "minting" },
@@ -295,12 +299,17 @@ function AddAgentAttempt({
           </DialogTitle>
           <DialogDescription>
             {needsSetup
-              ? "First, set up Antigravity on the machine you want to connect."
+              ? `First, set up ${entry.name} on the machine you want to connect.`
               : `Run this on the machine where ${entry.name} is installed.`}
           </DialogDescription>
         </DialogHeader>
 
-        {needsSetup && <AntigravitySetup />}
+        {needsSetup &&
+          (entry.id === "antigravity" ? (
+            <AntigravitySetup />
+          ) : (
+            hosted && <HostedAgentSetup agent={hosted} />
+          ))}
 
         {/* Single live region for every phase's status text, so a screen
             reader announces each stage transition (machine online, agent
@@ -441,6 +450,36 @@ function AddAgentAttempt({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function HostedAgentSetup({ agent }: { agent: HostedAgent }) {
+  return (
+    <ol className="ml-4 min-w-0 space-y-3 text-sm" style={{ listStyleType: "decimal" }}>
+      <li>
+        Install {agent.name}
+        {agent.alias ? ` (${agent.alias})` : ""}.{" "}
+        <a
+          href={agent.setupUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline underline-offset-2"
+        >
+          Setup guide
+        </a>
+        {agent.install && <InstallCommand shell="a terminal" command={agent.install} />}
+      </li>
+      <li>
+        {agent.signIn ? (
+          <>
+            Run <code className="rounded bg-muted px-1 py-0.5">{agent.signIn}</code> and finish
+            signing in, then return here.
+          </>
+        ) : (
+          "Start it once and finish signing in, then return here."
+        )}
+      </li>
+    </ol>
   );
 }
 

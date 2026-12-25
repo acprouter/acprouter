@@ -1,5 +1,6 @@
 import type * as acp from "@agentclientprotocol/sdk";
 import { z } from "zod";
+import { AgentTurnFailureSchema } from "./agent-turn-failure";
 
 /**
  * These four wrap real ACP protocol types (`@agentclientprotocol/sdk`'s "."
@@ -105,7 +106,12 @@ export const AgentSessionStreamEventVOSchema = z.discriminatedUnion("type", [
     optionId: z.string(),
   }),
   z.object({ type: z.literal("turn_ended"), stopReason: AcpStopReasonSchema }),
-  z.object({ type: z.literal("session_ended"), reason: z.string() }),
+  z.object({
+    type: z.literal("session_ended"),
+    reason: z.string(),
+    /** Set when the agent itself ended the turn with an error, rather than being lost. */
+    agentFailure: AgentTurnFailureSchema.optional(),
+  }),
   /**
    * A session-level remark that is not the agent speaking — currently only
    * "this agent could not accept that attachment, here is what happened to

@@ -18,6 +18,11 @@ import type { AuthStatus } from "../config";
 import { type BridgeAgentDeps, createBridgeAgentApp } from "./bridge-agent";
 import { toBridgeWebSocketHeaders, toBridgeWebSocketUrl } from "./bridge-url";
 
+export { resolveAgentDistribution } from "./agent-distribution";
+/** Used by hosts that embed this bridge (Buda Connector) to prepare agents and report what they can run. */
+export { type DownloadRunner, downloadNpxPackage, npxPackageOf } from "./agent-download";
+export { findInstalledAgentClis } from "./agent-path";
+
 const INITIAL_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 30_000;
 /** Reconnecting a connection that was genuinely open (not a cold start) gets this floor instead of the full backoff — a transient blip on an already-healthy link shouldn't wait as long as "can't reach the Router at all". */
@@ -99,6 +104,13 @@ export interface BridgeConnectionConfig {
 }
 
 /**
+ * A host that is restarting can accept the TCP connection and never answer the
+ * upgrade. Without a limit that attempt never closes, so it is never retried
+ * and the machine's agents stay unreachable until the process restarts.
+ */
+const HANDSHAKE_TIMEOUT_MS = 10_000;
+
+/**
  * Dials the Router and holds the ACP agent-role connection open for as long
  * as the bridge process runs, reconnecting with exponential backoff (capped
  * at 30s) on any drop — Router restart, network blip, laptop sleep/wake.
@@ -166,7 +178,7 @@ export function startBridgeConnection(
     if (stopped) return;
     log(`bridge connecting to ${url}`);
     setAttached(false);
-    const socket = new WebSocket(url, headers ? { headers } : undefined);
+    const socket = new WebSocket(url, { headers, handshakeTimeout: HANDSHAKE_TIMEOUT_MS });
     currentSocket = socket;
 
     // Wiring MUST happen synchronously inside the "open" listener, with no

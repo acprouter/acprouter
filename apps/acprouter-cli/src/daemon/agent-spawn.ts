@@ -4,9 +4,12 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { AGENT_NOT_STARTED_REASON } from "@acprouter/contract/types/hosted-agents";
 import * as acp from "@agentclientprotocol/sdk";
 import spawn from "cross-spawn";
+import { resolveCliVersion } from "../version";
 import { resolveAgentDistribution, type SpawnSpec } from "./agent-distribution";
+import { withAgentSearchPath } from "./agent-path";
 import { streamFromChildProcess } from "./subprocess-stream";
 import { terminateAgent } from "./terminate-agent";
 
@@ -51,26 +54,9 @@ export function getAgentSpawnOptions(cwd: string): {
   };
 }
 
-function agentEnvironment(registrySlug: string, command: string): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  // Services may start Node by absolute path. Keep configured shims first
-  // and preserve Windows' original Path spelling in the copied environment.
-  if (command === "npx") {
-    const pathKey =
-      process.platform === "win32"
-        ? (Object.keys(env).find((key) => key.toUpperCase() === "PATH") ?? "Path")
-        : "PATH";
-    const searchPath = env[pathKey];
-    const paths = searchPath ? searchPath.split(path.delimiter) : [];
-    const fallbacks = [path.dirname(process.execPath)];
-    if (process.platform === "darwin") fallbacks.push("/opt/homebrew/bin", "/usr/local/bin");
-    // npm also needs sh to run the adapter, even if the service has no PATH.
-    if (process.platform !== "win32") fallbacks.push("/usr/bin", "/bin");
-    for (const dir of fallbacks) {
-      if (path.isAbsolute(dir) && !paths.includes(dir)) paths.push(dir);
-    }
-    env[pathKey] = paths.join(path.delimiter);
-  }
+function agentEnvironment(registrySlug: string, spec: SpawnSpec): NodeJS.ProcessEnv {
+  // Registry variables are defaults: what the user set on this machine wins.
+  const env = withAgentSearchPath({ ...spec.env, ...process.env });
   if (registrySlug === "codex-acp") {
     const sourceDirectory = path.dirname(fileURLToPath(import.meta.url));
     const packageRoot = existsSync(path.join(sourceDirectory, "../package.json"))
@@ -153,7 +139,7 @@ export async function spawnAndInitializeAgent(
   try {
     child = spawn(spawnSpec.command, spawnSpec.args, {
       ...getAgentSpawnOptions(options.dir),
-      env: agentEnvironment(options.registrySlug, spawnSpec.command),
+      env: agentEnvironment(options.registrySlug, spawnSpec),
     });
     // Waiting for spawn catches OS errors before ACP writes to an unopened pipe.
     await once(child, "spawn");
@@ -169,6 +155,8 @@ export async function spawnAndInitializeAgent(
     inner = clientApp.connect(streamFromChildProcess(child));
     const initializeResult = await inner.agent.request(acp.methods.agent.initialize, {
       protocolVersion: acp.PROTOCOL_VERSION,
+      // Optional in ACP, but Doubao rejects `initialize` without a name.
+      clientInfo: { name: "acprouter", title: "ACP Router", version: resolveCliVersion() },
       clientCapabilities: options.onElicitation ? { elicitation: { form: {}, url: {} } } : {},
     });
     return { registrySlug: options.registrySlug, spawnSpec, child, inner, initializeResult };
@@ -179,7 +167,7 @@ export async function spawnAndInitializeAgent(
     if (launchError) throw launchError;
     if (error instanceof acp.RequestError) throw error;
     throw acp.RequestError.internalError(
-      { registrySlug: options.registrySlug },
+      { registrySlug: options.registrySlug, reason: AGENT_NOT_STARTED_REASON },
       `spawned agent failed to initialize: ${error instanceof Error ? error.message : String(error)}`,
     );
   }

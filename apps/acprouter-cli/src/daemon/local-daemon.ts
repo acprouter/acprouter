@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import {
   ensureAcprouterHome,
   HEARTBEAT_STALE_MS,
@@ -359,13 +360,16 @@ export function startForeground(options: StartOptions = {}): Promise<number> {
     },
   );
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    child.once("error", reject);
     child.once("exit", (code) => resolve(code ?? 0));
   });
 }
 
 export interface StopOptions {
   home?: string;
+  /** A replacement may only stop the same live bridge the user approved. */
+  expected?: PidInfo;
   timeoutMs?: number;
   force?: boolean;
   killTimeoutMs?: number;
@@ -389,10 +393,21 @@ async function waitForExit(pid: number, timeoutMs: number): Promise<boolean> {
 export async function stopDaemon(options: StopOptions = {}): Promise<StopResult> {
   const state = resolveLocalDaemonState(options.home);
   if (!state.pidInfo) return { action: "not_running" };
+  if (
+    options.expected &&
+    (!isDeepStrictEqual(state.pidInfo, options.expected) || (state.running && !state.heartbeat))
+  ) {
+    throw new Error("Cannot verify the original bridge. Check acprouter status.");
+  }
 
   const pid = state.pidInfo.pid;
+  const clearPid = () => {
+    // A new bridge may have claimed the file while we waited for this one to exit.
+    if (isDeepStrictEqual(readPidFile(state.pidPath), state.pidInfo))
+      removeStateFile(state.pidPath);
+  };
   if (!isProcessRunning(pid)) {
-    removeStateFile(state.pidPath);
+    clearPid();
     return { action: "not_running" };
   }
 
@@ -405,7 +420,7 @@ export async function stopDaemon(options: StopOptions = {}): Promise<StopResult>
   const exitedGracefully = await waitForExit(pid, options.timeoutMs ?? DEFAULT_STOP_TIMEOUT_MS);
   if (request) removeStateFile(request);
   if (exitedGracefully) {
-    removeStateFile(state.pidPath);
+    clearPid();
     return { action: "stopped", pid };
   }
 
@@ -417,7 +432,7 @@ export async function stopDaemon(options: StopOptions = {}): Promise<StopResult>
 
   signalBridge(state.pidInfo, "SIGKILL");
   const killed = await waitForExit(pid, options.killTimeoutMs ?? KILL_GRACE_MS);
-  removeStateFile(state.pidPath);
+  clearPid();
   if (!killed) {
     throw new Error(`Bridge (PID ${pid}) did not exit even after SIGKILL.`);
   }

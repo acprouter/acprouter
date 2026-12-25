@@ -1,9 +1,10 @@
 import { rmSync } from "node:fs";
 import path from "node:path";
+import { agentTurnFailureData } from "@acprouter/contract";
 import * as acp from "@agentclientprotocol/sdk";
 import { AcpServer } from "@agentclientprotocol/sdk/experimental/server";
 import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 import { runWithMemberContext } from "../../../context";
 import { type Database, getDb } from "../../../db";
@@ -19,6 +20,7 @@ import { listAgents } from "./agents-logic";
 import { createConsumerAcpAgentApp, resolveConsumerAcpAuth } from "./consumer-acp-connection";
 import { mintConsumerApiKey } from "./consumer-api-keys-logic";
 import { acceptMachineBridgeConnection } from "./machine-bridge-connection";
+import { getMachineBridge } from "./machine-bridge-registry";
 import { mintEnrollmentToken, redeemEnrollmentToken } from "./machines-logic";
 
 const SCRATCH_DIR = ".data/consumer-acp-connection-test";
@@ -145,6 +147,18 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
       })
       .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
         machinePrompts.push(ctx.params.prompt);
+        const [first] = ctx.params.prompt;
+        if (first?.type === "text" && first.text === "signed-out")
+          throw acp.RequestError.authRequired(agentTurnFailureData("sign_in"));
+        if (first?.type === "text" && first.text === "usage-limit")
+          throw new acp.RequestError(
+            -32003,
+            "Limit reached for /home/private",
+            agentTurnFailureData("usage_limit"),
+          );
+        // No reason from the bridge: the agent may have been lost midway.
+        if (first?.type === "text" && first.text === "unmarked")
+          throw new acp.RequestError(-32000, "Authentication required");
         const outcome = await ctx.client.request(acp.methods.client.session.requestPermission, {
           sessionId: ctx.params.sessionId,
           toolCall: {
@@ -420,6 +434,72 @@ describe("createConsumerAcpAgentApp / resolveConsumerAcpAuth", () => {
     },
   );
 
+  it("keeps the bridge's reason when its error comes from another copy of the SDK", async () => {
+    const agentId = await connectFakeBridgedMachine("tenant-a", "foreign-error");
+    const [agent] = await db.select().from(acprouterAgents).where(eq(acprouterAgents.id, agentId));
+    const key = await runWithMemberContext({ db, ownerId: "tenant-a" }, () =>
+      mintConsumerApiKey(db, agentId, "consumer", "http://localhost"),
+    );
+    const bridge = getMachineBridge(agent.machineId as string);
+    if (!bridge) throw new Error("no bridge");
+    // Same shape as the SDK's RequestError, but not an instance of this copy's class.
+    const foreign = Object.assign(new Error("Internal error: still downloading"), {
+      name: "RequestError",
+      code: -32603,
+      data: { reason: "agent_downloading" },
+    });
+    vi.spyOn(bridge.connection.agent, "request").mockRejectedValueOnce(foreign);
+    const { client, socket } = await connectConsumer(agentId, key.rawKey);
+    try {
+      await client.agent.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      await expect(
+        client.agent.request(acp.methods.agent.session.new, { cwd: "/", mcpServers: [] }),
+      ).rejects.toMatchObject({ code: -32603, data: { reason: "agent_downloading" } });
+    } finally {
+      client.close();
+      socket.close();
+    }
+  });
+  it.each([
+    ["signed-out", { code: -32000, data: { agentTurnFailure: "sign_in" } }],
+    [
+      "usage-limit",
+      {
+        code: -32603,
+        message: "The agent ended this turn with an error.",
+        data: { agentTurnFailure: "usage_limit" },
+      },
+    ],
+    ["unmarked", { code: -32603, message: "Internal error" }],
+  ])("reports a refused turn to the consumer as what it was: %s", async (text, expected) => {
+    const agentId = await connectFakeBridgedMachine("tenant-a", `refused-${text}`);
+    const key = await runWithMemberContext({ db, ownerId: "tenant-a" }, () =>
+      mintConsumerApiKey(db, agentId, "consumer", "http://localhost"),
+    );
+    const { client, socket } = await connectConsumer(agentId, key.rawKey);
+    try {
+      await client.agent.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      const { sessionId } = await client.agent.request(acp.methods.agent.session.new, {
+        cwd: "/",
+        mcpServers: [],
+      });
+      await expect(
+        client.agent.request(acp.methods.agent.session.prompt, {
+          sessionId,
+          prompt: [{ type: "text", text }],
+        }),
+      ).rejects.toMatchObject(expected);
+    } finally {
+      client.close();
+      socket.close();
+    }
+  });
   it("binds sessions to the creating consumer and preserves the session after stop", async () => {
     machineCancellations = [];
     const agentId = await connectFakeBridgedMachine("tenant-a", "bound-consumer-session");

@@ -1,7 +1,7 @@
 # ACP Router
 
-ACP Router is a server with a public address that your local AI coding agents (Claude Code, Codex, and
-CodeBuddy Code / WorkBuddy) dial *out* to — so a laptop with no public IP and no open ports becomes
+ACP Router is a server with a public address that your local AI coding agents (Claude Code, Codex,
+CodeBuddy / WorkBuddy, Doubao, Cursor, Kiro and every other agent in the ACP registry) dial *out* to — so a laptop with no public IP and no open ports becomes
 something the browser, your team, or
 another product can reach and drive over [ACP](https://agentclientprotocol.com).
 
@@ -48,7 +48,8 @@ directly on the dashboard; there's no login screen, because there is no login in
 
 ## Connecting an agent
 
-Sidebar → **Agents** → **Add** → *Claude Code*, *Codex*, or *CodeBuddy Code*. The dialog shows a one-line command:
+Sidebar → **Agents** → **Add** → pick an agent (well-known ones first; *Show all* and search list the rest). Agents that run
+their own CLI, such as Doubao, Cursor or Kiro, must be installed and signed in on that computer first. The dialog shows a one-line command:
 
 ```bash
 npx @acprouter/cli@latest connect --server http://<router> --token <one-time>
@@ -58,6 +59,12 @@ Run it on the machine where the agent is installed (not on the Router's own mach
 same box). The CLI detects the agent, drives sign-in if the agent demands one, and holds an outbound
 connection back to the Router — no port forwarding, no inbound firewall rule needed on that machine. The
 card in the dashboard goes green once it's connected, showing the detected version and working directory.
+
+If the CLI asks to replace a saved connection, check the server and project folder before typing
+`y`. Switching can interrupt active sessions. Press Enter to keep the current connection and leave
+the token unused. You can switch a running bridge directly with the dashboard command. Run it
+without `--json` so you can confirm the change. If the token has expired, select **Check again**
+in the dashboard for a fresh command.
 
 *Buda* agents (already ACP-native over WebSocket) skip the CLI entirely — the Add dialog just takes an
 endpoint and an API key.

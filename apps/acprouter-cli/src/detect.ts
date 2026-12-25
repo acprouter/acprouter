@@ -1,5 +1,8 @@
 /// <reference path="./cross-spawn.d.ts" />
+import { getHostedAgent, HOSTED_AGENTS } from "@acprouter/contract/types/hosted-agents";
 import spawn from "cross-spawn";
+import { resolveAgentDistribution } from "./daemon/agent-distribution";
+import { isCommandInstalled, withAgentSearchPath } from "./daemon/agent-path";
 
 export interface DetectionResult {
   slug: string;
@@ -9,22 +12,28 @@ export interface DetectionResult {
 }
 
 /**
- * The bridged agents — mapped to the underlying
- * CLI the ACP adapter wraps. This is deliberately NOT a registry fetch: the
- * CLI stays a focused, fast-starting package (spec §6.1), and detection only
- * needs to know what binary to look for, not the adapter's pinned
- * `distribution` — resolving *that* against the CLI's own pinned registry
- * copy is task #8's job, enforcing the registry-only-spawning invariant
- * (spec §8.2), not this one's.
+ * Agents fetched through `npx` whose own CLI also tells us whether the person
+ * uses them here: the ACP adapter wraps that CLI, or shares its sign-in. The
+ * `requiresCli` agents need no entry, their command comes from the same pinned
+ * registry copy that spawns them. No network and no registry fetch: the CLI
+ * stays a focused, fast-starting package (spec §6.1).
  */
-const DETECTORS: Record<string, { binary: string; versionArgs: string[] }> = {
-  "claude-acp": { binary: "claude", versionArgs: ["--version"] },
-  "codex-acp": { binary: "codex", versionArgs: ["--version"] },
-  antigravity: { binary: "agy", versionArgs: ["--version"] },
-  "codebuddy-code": { binary: "codebuddy", versionArgs: ["--version"] },
+const ADAPTED_CLIS: Record<string, string> = {
+  "claude-acp": "claude",
+  "codex-acp": "codex",
+  "codebuddy-code": "codebuddy",
 };
 
-export const KNOWN_AGENT_SLUGS = Object.keys(DETECTORS);
+function cliFor(slug: string): string | null {
+  if (ADAPTED_CLIS[slug]) return ADAPTED_CLIS[slug];
+  if (!getHostedAgent(slug)?.requiresCli) return null;
+  return resolveAgentDistribution(slug)?.command ?? null;
+}
+
+/** Agents with a CLI to look for. The rest start through npx / uvx on first use. */
+export const KNOWN_AGENT_SLUGS = HOSTED_AGENTS.map((agent) => agent.slug).filter(
+  (slug) => cliFor(slug) !== null,
+);
 
 /**
  * Detects whether the underlying tool for a bridged agent is installed on
@@ -34,26 +43,33 @@ export const KNOWN_AGENT_SLUGS = Object.keys(DETECTORS);
  * request that is guaranteed to fail."
  */
 export function detectAgent(slug: string): DetectionResult {
-  const detector = DETECTORS[slug];
-  if (!detector) {
+  const binary = cliFor(slug);
+  if (!binary) {
+    const spec = resolveAgentDistribution(slug);
+    if (spec && isCommandInstalled(spec.command))
+      return { slug, installed: true, version: null, reason: null };
     return {
       slug,
       installed: false,
       version: null,
-      reason: `Detection not implemented for "${slug}".`,
+      reason: spec
+        ? `"${spec.command}" was not found on PATH. Install it, then run connect again.`
+        : `Detection not implemented for "${slug}".`,
     };
   }
 
-  const result = spawn.sync(detector.binary, detector.versionArgs, {
+  const versionArgs = ["--version"];
+  const result = spawn.sync(binary, versionArgs, {
     encoding: "utf8",
     timeout: 5000,
+    env: withAgentSearchPath(process.env),
   });
 
   if (result.error) {
     const code = (result.error as NodeJS.ErrnoException).code;
     const reason =
       code === "ENOENT"
-        ? `"${detector.binary}" was not found on PATH. Install it, then run connect again.`
+        ? `"${binary}" was not found on PATH. Install it, then run connect again.`
         : result.error.message;
     return { slug, installed: false, version: null, reason };
   }
@@ -63,7 +79,7 @@ export function detectAgent(slug: string): DetectionResult {
       slug,
       installed: false,
       version: null,
-      reason: `"${detector.binary} ${detector.versionArgs.join(" ")}" exited with code ${result.status}.`,
+      reason: `"${binary} ${versionArgs.join(" ")}" exited with code ${result.status}.`,
     };
   }
 

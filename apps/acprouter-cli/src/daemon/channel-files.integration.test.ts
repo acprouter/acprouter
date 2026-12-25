@@ -319,6 +319,17 @@ describe.skipIf(!supportsChannelFiles())(
       expect(existsSync(prepared.outputDirectory)).toBe(false);
     });
 
+    it("gives the slot back when the agent rejects the prompt", async () => {
+      // One more than the capacity: an agent that is signed out rejects every turn.
+      for (const turnId of ["one", "two", "three"]) {
+        const prepared = await service.begin({ sessionId: "session", turnId, files: [] });
+        const scope = { sessionId: "session", turnId, transferId: prepared.transferId };
+        await service.commit(scope);
+        service.startPrompt("session", scope)("rejected");
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    });
+
     it("bounds transfer count, total bytes, declared file count, read size, and expired preparation cleanup", async () => {
       const prepared = await service.begin({ sessionId: "session", turnId: "one", files: [] });
       await service.begin({ sessionId: "session", turnId: "two", files: [] });
