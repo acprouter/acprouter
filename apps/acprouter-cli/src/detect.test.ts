@@ -1,13 +1,15 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { describe, expect, it } from "vitest";
+import spawn from "cross-spawn";
+import { describe, expect, it, vi } from "vitest";
 import { detectAgent, detectAllKnownAgents, KNOWN_AGENT_SLUGS } from "./detect";
 
 describe("detectAgent", () => {
   it("detects a command on PATH, including a Windows npm command shim", () => {
     const dir = mkdtempSync(join(tmpdir(), "acprouter-detect-"));
     const originalPath = process.env.PATH;
+    const probe = vi.spyOn(spawn, "sync");
     try {
       const windows = process.platform === "win32";
       writeFileSync(
@@ -21,7 +23,13 @@ describe("detectAgent", () => {
         version: "codex-test-1",
         reason: null,
       });
+      expect(probe).toHaveBeenCalledWith(
+        "codex",
+        ["--version"],
+        expect.objectContaining({ windowsHide: true, timeout: 5000 }),
+      );
     } finally {
+      probe.mockRestore();
       process.env.PATH = originalPath;
       rmSync(dir, { recursive: true, force: true });
     }

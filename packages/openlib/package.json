@@ -125,6 +125,10 @@
       "types": "./storage/types.ts",
       "default": "./storage/types.ts"
     },
+    "./storage/storage-key": {
+      "types": "./storage/storage-key.ts",
+      "default": "./storage/storage-key.ts"
+    },
     "./storage/user-content-headers": {
       "types": "./storage/user-content-headers.ts",
       "default": "./storage/user-content-headers.ts"

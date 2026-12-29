@@ -9,5 +9,28 @@ onlyBuiltDependencies:
   - esbuild
   - unrs-resolver
 
+overrides:
+  '@ai-sdk/provider': ^3.0.8
+  '@better-auth/core>zod': 4.6.7
+  '@better-auth/sso>zod': 4.6.7
+  '@gaia-agent/sdk': 0.1.26
+  '@types/glob': '-'
+  '@types/minimatch': '-'
+  '@types/uuid': '-'
+  'ai': ^6.0.264
+  'better-auth>zod': 4.6.7
+  'drizzle-orm': 0.45.2
+  'nanoid': ^6.0.1
+  'next': 16.4.5
+  'prosemirror-model': 1.25.11
+  'prosemirror-view': 1.42.1
+  'shiki': 3.23.0
+  'xlsx': 0.18.5
+  'zod': 4.5.4
+  'next-ws': 2.2.12
+  'postgres': 3.4.8
+
 patchedDependencies:
+  'next@16.4.5': patches/next@16.4.5.patch
   'next-ws@2.2.12': patches/next-ws@2.2.12.patch
+  'postgres@3.4.8': patches/postgres@3.4.8.patch

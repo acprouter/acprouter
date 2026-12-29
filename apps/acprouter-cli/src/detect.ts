@@ -62,6 +62,7 @@ export function detectAgent(slug: string): DetectionResult {
   const result = spawn.sync(binary, versionArgs, {
     encoding: "utf8",
     timeout: 5000,
+    windowsHide: true,
     env: withAgentSearchPath(process.env),
   });
 
